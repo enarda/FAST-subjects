@@ -1,7 +1,7 @@
 """FAST Subject Assistant — suggest FAST Topical headings for DRUM items."""
 
 from .constants import CANDIDATE_TOP_N, QUERY_WEIGHTS, RERANK_BETA
-from .drum import compose_query_input, load_drum_collection, load_drum_item
+from .drum import load_drum_collection, load_drum_item
 from .indexing import (
     build_replaced_by_map,
     build_tfidf_index,
@@ -31,7 +31,6 @@ __all__ = [
     "CANDIDATE_TOP_N",
     "QUERY_WEIGHTS",
     "RERANK_BETA",
-    "compose_query_input",
     "load_drum_collection",
     "load_drum_item",
     "build_replaced_by_map",

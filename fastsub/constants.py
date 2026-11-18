@@ -42,10 +42,8 @@ BASE_LABEL_WEIGHT = 2
 
 QUERY_WEIGHTS: dict[str, int] = {"title": 3, "subjects": 2, "abstract": 1}
 
-# Multiplier on the abstract-slot weight specifically when that slot is
-# filled by the collection description instead of the item's own text.
-# 1.0 = full parity (current default — "just give it a shot").
-COLLECTION_FALLBACK_WEIGHT = 1.0
+# v0.5.0: COLLECTION_FALLBACK_WEIGHT removed with the collection-description
+# fallback (drum.py, tier 3 is now title_subjects).
 
 
 # ---------------------------------------------------------------------------

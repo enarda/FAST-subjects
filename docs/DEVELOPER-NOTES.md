@@ -111,6 +111,15 @@ Prune prompt redrafted for 4–8B models, from the 2026-10-21 three-model runs (
 - Tests: the three prompt tests now check the new contract (no exclusion vocabulary, section order, `Abstract: (none)`, no `query_source`); one schema test covers the cap. 133 passed, 6 skipped (0.4.0 tree: 130 passed, 6 skipped).
 - Not yet verified on a live `llama-server`. Compare it against the 2026-10-21 baseline (whole-list answers, self-exclusion rationales, boilerplate-only headings, empty rate) before deciding anything that depends on it.
 
+**No-abstract items (rulings of 2026-11-18).**
+
+- Tier 3 is now `title_subjects`. An item with no abstract and no description of at least `MIN_DESCRIPTION_LEN` characters is searched and judged on its title and keywords only, and the prompt shows `Abstract: (none)`. `drum.load_drum_item` sets the tier itself. `compose_query_input` and `COLLECTION_FALLBACK_WEIGHT` are removed. Reason: in the 2026-10-21 Library Award run, 20–33% of the headings each model kept on its 40 fallback items traced only to the collection's submission notice. Examples are `December`, `Library directors` and `Undergraduate libraries`, and the models cited that notice as item content.
+- `query_source` labels no longer misreport. In 0.4.0, every no-text item was labeled `collection_description`, even when the collection had no description.
+- The run log records each item's `query_source`, and `review.html` (`report_html` 1.1) reads it from there. Logs from before 0.5.0 have no `query_source`. For those runs the page applies the old rule: an item with no text of its own shows the collection description it was searched with, labeled `collection_description`, or `title_subjects` when the collection had none.
+- Collections are still fetched and stored (`collection.json`) for their name and for pre-0.5.0 pages. `verify_phase4_revisions --collection-json` is accepted and ignored.
+- Tests: 139 passed, 6 skipped. New `test_drum_tiers.py`, three `report_html` tier tests, and the end-to-end test's no-abstract item now carries a keyword and is checked for title-and-keyword retrieval.
+- Not run against the real index from this environment. The next `fastsub compare` is the first real-data test.
+
 ## Changes in 0.3.0
 
 - **`report_html.py`** writes `review.html` into the run folder. `build_payload(run_dir, title, items_dir)` reads `RUN.json`, each model's `runlog.jsonl` and `candidate_sets.jsonl`, and the item records (abstract, subjects, DRUM link); `write_html` embeds that payload as JSON (`</` escaped as `<\\/`) in one HTML file with inline CSS and JS, no network calls, light and dark themes. Item categories: agree / split / problem / none, computed from the per-model `PruneOutcome.status` and kept labels. Model display names come from `providers.PROFILES` and abstract and tier context from `drum`; both lookups are wrapped so a missing piece degrades the page and never stops it.

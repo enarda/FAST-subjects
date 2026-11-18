@@ -77,7 +77,8 @@ ITEMS = [
           "Excavations in Annapolis recovered pottery and archaeology finds.", ["archaeology"]),
     _item("00000000-0000-0000-0000-00000000000b", "A geophysical survey of College Creek",
           "Geophysical surveys located buried features near College Creek."),
-    _item("00000000-0000-0000-0000-00000000000c", "Field notes, box 3"),   # no abstract -> collection text
+    # no abstract -> title_subjects (v0.5.0): searched on title and keywords only
+    _item("00000000-0000-0000-0000-00000000000c", "Field notes, box 3", subjects=["pottery"]),
 ]
 
 COLLECTION_JSON = {
@@ -220,10 +221,14 @@ def test_compare_end_to_end(home, drum, fake_server):
     for i in range(3):
         assert len({logs[k][i]["candidate_digest"] for k in logs}) == 1
 
-    # the no-abstract item searched with the (HTML-stripped) collection text
+    # the no-abstract item searched on its title and keywords only; the
+    # collection text ("Archaeology in Annapolis was a city-wide excavation")
+    # would have pulled in Archaeology / Excavations (Archaeology)
     cands = [json.loads(l) for l in (run_dir / "qwen3.5-4b" / "candidate_sets.jsonl").read_text().splitlines()]
     c_item = next(c for c in cands if c["item_id"].endswith("c"))
-    assert c_item["candidates"], "tier-3 item got no candidates"
+    assert [c["label"] for c in c_item["candidates"]] == ["Pottery"]
+    c_log = next(r for r in logs["qwen3.5-4b"] if r["item_id"].endswith("c"))
+    assert c_log["query_source"] == "title_subjects"
 
     rows = list(csv.DictReader(open(run_dir / "disagreements.csv", encoding="utf-8-sig")))
     assert len(rows) == 3 and rows[0]["item_title"] and rows[0]["drum_link"].startswith("https://drum.lib.umd.edu/items/")

@@ -22,8 +22,10 @@ regenerate it; also runnable alone:
 
     python -m fastsub.report_html "<run folder>"
 
-Version 1.0. Reads the run-log format of fastsub 0.2.0 (item_title present;
-older logs fall back to the harvested record for the title).
+Version 1.1. Reads the run-log format of fastsub 0.2.0 (item_title present;
+older logs fall back to the harvested record for the title). 1.1 (fastsub
+0.5.0): the text tier comes from the run log's query_source; logs without it
+are resolved by the pre-0.5.0 collection-description rule.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from pathlib import Path
 
 from .prune_compare import ITEM_PAGE, _JUDGED, load_run_dir
 
-VERSION = "1.0"
+VERSION = "1.1"
 PAGE_NAME = "review.html"
 RAW_CAP = 4000   # characters of a rejected/errored raw completion kept in the page
 
@@ -83,16 +85,22 @@ def _harvest_dir(run_dir: Path, run: dict, items_dir: Path | None) -> Path | Non
     return d if (d / "items").is_dir() else None
 
 
-def _harvested(coll_dir: Path | None, ids: list[str]) -> dict[str, dict]:
+def _harvested(coll_dir: Path | None, ids: list[str], legacy: bool = False) -> dict[str, dict]:
     """item_id -> {title, abstract, subjects, query_source}, resolved the same
-    way the run resolved them (drum.load_drum_item + compose_query_input), so
-    the tier shown is the tier that was queried. Any failure leaves the page
-    without that context rather than failing the report."""
+    way the run resolved them, so the tier shown is the tier that was
+    queried. Any failure leaves the page without that context rather than
+    failing the report.
+
+    legacy: the run predates v0.5.0 (its log records no query_source).
+    Those runs substituted the collection description for items with no
+    text of their own; the page shows that description and labels the item
+    collection_description, or title_subjects when the collection had no
+    description and nothing was substituted (0.4.0 mislabeled that case)."""
     if not coll_dir:
         return {}
     try:
-        from .drum import compose_query_input, load_drum_item
-        coll = _read_json(coll_dir / "collection.json") or {}
+        from .drum import load_drum_item
+        coll = (_read_json(coll_dir / "collection.json") or {}) if legacy else {}
     except Exception:
         return {}
     out: dict[str, dict] = {}
@@ -101,9 +109,11 @@ def _harvested(coll_dir: Path | None, ids: list[str]) -> dict[str, dict]:
         if not p.exists():
             continue
         try:
-            it = compose_query_input(load_drum_item(p), coll)
+            it = load_drum_item(p)
         except Exception:
             continue
+        if legacy and it.get("query_source") == "title_subjects" and coll.get("description"):
+            it = {**it, "abstract": coll["description"], "query_source": "collection_description"}
         out[iid] = {"title": it.get("title"), "abstract": it.get("abstract"),
                     "subjects": it.get("subjects") or [], "qsrc": it.get("query_source")}
     return out
@@ -153,7 +163,8 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
                 cands[iid] = []
                 order.append(iid)
 
-    harvested = _harvested(_harvest_dir(run_dir, run, items_dir), order)
+    legacy = not any("query_source" in r for recs in logs.values() for r in recs)
+    harvested = _harvested(_harvest_dir(run_dir, run, items_dir), order, legacy)
     run_models = run.get("models") or {}
 
     items = []
@@ -195,13 +206,15 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
                     known.add(lab)
 
         h = harvested.get(iid, {})
+        logged = next((by_model[m][iid]["query_source"] for m in logs
+                       if iid in by_model[m] and "query_source" in by_model[m][iid]), None)
         items.append({
             "id": iid,
             "title": title_seen or h.get("title") or "(untitled)",
             "link": ITEM_PAGE.format(uuid=iid),
             "abstract": h.get("abstract"),
             "subjects": h.get("subjects", []),
-            "qsrc": h.get("qsrc"),
+            "qsrc": logged or h.get("qsrc"),
             "mismatch": len(digests) > 1,
             "cat": _category(res),
             "cands": rows,
@@ -342,7 +355,7 @@ const M = D.models, ITEMS = D.items, MI = Object.fromEntries(M.map((m,i)=>[m.key
 const JUDGED = ['ok','empty'];
 const TAG = {topical:'650',geographic:'651',personal:'600',corporate:'610',event:'611',chronological:'648',form:'655',title:'630'};
 const FREE = new Set(['600','610','611','630']);
-const QS = {item_abstract:['Abstract',0],item_description:['Description',0],collection_description:['Collection text (fallback)',1]};
+const QS = {item_abstract:['Abstract',0],item_description:['Description',0],title_subjects:['Title and keywords only',1],collection_description:['Collection text (fallback)',1]};
 const S = {sel:null, cat:'all', q:'', unsel:false, view:'items', scope:'any'};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -421,7 +434,7 @@ function renderMain(){
   const qs = it.qsrc && QS[it.qsrc] ? `<span class="qs ${QS[it.qsrc][1]?'warn':''}" title="Text the search used: ${esc(it.qsrc)}">${QS[it.qsrc][0]}</span>` : '';
   let h = `<div class="ih"><h2>${esc(it.title)}</h2><div class="id"><a href="${esc(it.link)}" target="_blank" rel="noopener">Open in DRUM ↗</a> · ${esc(it.id)}${qs}</div></div>`;
   if (it.abstract || it.subjects.length)
-    h += `<details class="ctx" open><summary>Abstract and existing subject terms</summary>${it.abstract ? `<p>${esc(it.abstract)}</p>` : '<p class="note">No abstract or description on the item; the search used the collection description.</p>'}
+    h += `<details class="ctx" open><summary>Abstract and existing subject terms</summary>${it.abstract ? `<p>${esc(it.abstract)}</p>` : '<p class="note">No abstract or description on the item; the search and the models used the title and keywords only.</p>'}
       ${it.subjects.length ? `<div class="subs">${it.subjects.map(s=>`<span>${esc(s)}</span>`).join('')}</div>` : ''}</details>`;
   if (it.mismatch) h += '<div class="warn-b">The models were shown different candidate lists for this item, so their choices are not directly comparable.</div>';
   h += '<div class="mstat">' + M.map(m => {

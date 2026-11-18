@@ -83,3 +83,48 @@ def test_page_embeds_data_safely(tmp_path):
     blob = re.search(r'id="data">(.*?)</script>', html, re.S).group(1).replace("<\\/", "</")
     assert any("</script>" in i["title"] for i in json.loads(blob)["items"])
     assert 'charset="utf-8"' in html
+
+
+# -- v0.5.0: the text tier shown is the tier the run used ------------------
+
+def _harvest(tmp_path, description):
+    d = tmp_path / "coll"
+    (d / "items").mkdir(parents=True)
+    (d / "collection.json").write_text(json.dumps({"id": "c", "name": "C", "description": description}),
+                                       encoding="utf-8")
+    for iid, md in {"i1": {"dc.title": [{"value": "Agreed item"}],
+                           "dc.description.abstract": [{"value": "Own abstract."}]},
+                    "i3": {"dc.title": [{"value": "Nothing fits"}],
+                           "dc.subject": [{"value": "kw"}]}}.items():
+        (d / "items" / f"{iid}.json").write_text(json.dumps({"uuid": iid, "metadata": md}), encoding="utf-8")
+    return d
+
+
+def _log_query_source(run, qsrc):
+    for log in run.glob("*/runlog.jsonl"):
+        recs = [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()]
+        for r in recs:
+            r["query_source"] = qsrc.get(r["item_id"], "item_abstract")
+        log.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+
+def test_logged_query_source_wins_and_no_collection_text_is_shown(tmp_path):
+    run = _make_run(tmp_path)
+    _log_query_source(run, {"i3": "title_subjects"})
+    by = {i["id"]: i for i in build_payload(run, items_dir=_harvest(tmp_path, "BOILERPLATE"))["items"]}
+    assert by["i3"]["qsrc"] == "title_subjects"
+    assert by["i3"]["abstract"] is None
+    assert by["i1"]["abstract"] == "Own abstract."
+
+
+def test_pre_050_run_shows_the_collection_text_it_used(tmp_path):
+    run = _make_run(tmp_path)          # logs carry no query_source: a 0.4.0 run
+    by = {i["id"]: i for i in build_payload(run, items_dir=_harvest(tmp_path, "BOILERPLATE"))["items"]}
+    assert (by["i3"]["qsrc"], by["i3"]["abstract"]) == ("collection_description", "BOILERPLATE")
+    assert by["i1"]["qsrc"] == "item_abstract"
+
+
+def test_pre_050_run_without_collection_text_is_labeled_title_subjects(tmp_path):
+    run = _make_run(tmp_path)
+    by = {i["id"]: i for i in build_payload(run, items_dir=_harvest(tmp_path, None))["items"]}
+    assert (by["i3"]["qsrc"], by["i3"]["abstract"]) == ("title_subjects", None)

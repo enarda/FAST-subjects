@@ -4,8 +4,14 @@ Mirrors the DSpace REST shape drum-harvest.py already harvests against:
 item['metadata'] is a dict of field -> [{"value": ..., "language": ..., ...}].
 
 Three-tier query_source, settled against the Archaeology in Annapolis pilot
-(n=99): item_abstract (87.9%), item_description (1.0%), collection_description
-(11.1%). See fast-subject-assistant-todo.md, Phase 3.
+(n=99): item_abstract (87.9%), item_description (1.0%), and a third tier for
+items with neither (11.1%). See fast-subject-assistant-todo.md, Phase 3.
+
+v0.5.0: the third tier is title_subjects -- the item is searched and judged
+on its title and keywords alone. Through 0.4.0 the owning collection's
+description was substituted as the abstract (collection_description); the
+2026-10-21 runs showed it carrying administrative text (a submission window
+became the heading "December") that the models then cited as item content.
 """
 
 from __future__ import annotations
@@ -46,8 +52,7 @@ def load_drum_item(path: str | Path) -> dict:
     Tier 1: dc.description.abstract, used directly.
     Tier 2: dc.description, only if >= MIN_DESCRIPTION_LEN chars (below that
         it's reliably an administrative note, not content).
-    Tier 3 (neither usable): abstract is left None here; the caller resolves
-        it against the collection description via compose_query_input().
+    Tier 3 (neither usable): abstract None, query_source "title_subjects".
     """
     item = json.loads(Path(path).read_text(encoding="utf-8"))
     md = item["metadata"]
@@ -60,7 +65,7 @@ def load_drum_item(path: str | Path) -> dict:
     elif description and len(description) >= MIN_DESCRIPTION_LEN:
         source, text = "item_description", description
     else:
-        source, text = None, None
+        source, text = "title_subjects", None
 
     return {
         "uuid": item["uuid"],
@@ -74,7 +79,7 @@ def load_drum_item(path: str | Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Collection loading (Tier 3 fallback source)
+# Collection loading
 # ---------------------------------------------------------------------------
 
 _TAG = re.compile(r"<[^>]+>")
@@ -117,14 +122,3 @@ def load_drum_collection(collection_id: str, endpoint: str = ENDPOINT) -> dict:
     resp.raise_for_status()
     return collection_from_json(resp.json())
 
-
-def compose_query_input(item: dict, collection: dict) -> dict:
-    """Resolve an item with no usable item-level text against its owning
-    collection's description. No-op if the item already has an abstract."""
-    if item["abstract"]:
-        return item
-    return {
-        **item,
-        "abstract": collection["description"],
-        "query_source": "collection_description",
-    }
