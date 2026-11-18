@@ -7,7 +7,7 @@ instead of LLM rerank) and nothing here is meaningful to the LCGFT side.
 
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # ---------------------------------------------------------------------------
 # Phase 3 — abstract-tier fallback
@@ -106,6 +106,14 @@ PRUNE_TIMEOUT_SECONDS = 120.0
 # Non-thinking output for 30 candidates stays well under PRUNE_MAX_TOKENS;
 # the cap stops a runaway generation, it does not shape output.
 PRUNE_MAX_TOKENS = 1024
+
+# Most headings one constrained response may keep (the schema's maxItems).
+# v0.5.0: the 2026-10-21 runs showed small models switching from selecting
+# to annotating the whole candidate list (Qwen3.5 4B kept 29 of 30, with
+# 28 rationales saying "incorrectly included"). Gemma's largest legitimate
+# answers ran 11-13; 10 trims those slightly and makes a whole-list answer
+# impossible to generate.
+PRUNE_MAX_SELECTED = 10
 
 # Prompt is ~1.5-3k tokens (30 candidate lines + abstract). 8192 leaves
 # headroom and keeps KV cache small on an 8 GB card.
