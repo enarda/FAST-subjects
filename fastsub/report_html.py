@@ -25,7 +25,10 @@ regenerate it; also runnable alone:
 Version 1.1. Reads the run-log format of fastsub 0.2.0 (item_title present;
 older logs fall back to the harvested record for the title). 1.1 (fastsub
 0.5.0): the text tier comes from the run log's query_source; logs without it
-are resolved by the pre-0.5.0 collection-description rule.
+are resolved by the pre-0.5.0 collection-description rule. Each item carries
+`sug`, the vote rule's result (prune_compare.suggested; null when fewer than
+VOTE_MIN_MODELS models judged it): the page lists suggested headings first,
+then set-aside ones, and the MARC lines default to the suggested set.
 """
 
 from __future__ import annotations
@@ -35,7 +38,8 @@ import json
 import sys
 from pathlib import Path
 
-from .prune_compare import ITEM_PAGE, _JUDGED, load_run_dir
+from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES
+from .prune_compare import ITEM_PAGE, _JUDGED, load_run_dir, suggested
 
 VERSION = "1.1"
 PAGE_NAME = "review.html"
@@ -217,6 +221,7 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
             "qsrc": logged or h.get("qsrc"),
             "mismatch": len(digests) > 1,
             "cat": _category(res),
+            "sug": suggested([by_model[m].get(iid) for m in logs]),
             "cands": rows,
             "res": res,
         })
@@ -239,6 +244,7 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
             "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
             "tool": f"report_html {VERSION}",
             "context": bool(harvested),
+            "vote": {"min_models": VOTE_MIN_MODELS, "min_votes": VOTE_MIN_VOTES},
         },
         "models": [{"key": m, "name": names.get(m, m)} for m in logs],
         "summary": summary.read_text(encoding="utf-8") if summary.exists() else "",
@@ -316,6 +322,7 @@ ul.cands{list-style:none;margin:14px 0 0;padding:0;background:var(--panel);borde
 .cand:last-child{border-bottom:0}
 .cand.all{border-left-color:var(--all)}.cand.some{border-left-color:var(--some)}.cand.solo{border-left-color:var(--accent)}
 .cand.un{opacity:.6;padding:5px 12px}
+.cand.aside{opacity:.8}
 .lbl{font-weight:600;font-size:15px}.cand.un .lbl{font-weight:450;font-size:14px}
 .kept{display:inline-flex;gap:4px;margin-left:8px;vertical-align:1px}
 .br{color:var(--mute);font-size:12.5px;margin-top:1px}
@@ -356,7 +363,8 @@ const JUDGED = ['ok','empty'];
 const TAG = {topical:'650',geographic:'651',personal:'600',corporate:'610',event:'611',chronological:'648',form:'655',title:'630'};
 const FREE = new Set(['600','610','611','630']);
 const QS = {item_abstract:['Abstract',0],item_description:['Description',0],title_subjects:['Title and keywords only',1],collection_description:['Collection text (fallback)',1]};
-const S = {sel:null, cat:'all', q:'', unsel:false, view:'items', scope:'any'};
+const S = {sel:null, cat:'all', q:'', unsel:false, view:'items', scope:'sug'};
+const V = D.meta.vote || {min_models:3, min_votes:2};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = v => v == null ? '–' : (Number.isInteger(v) ? v.toLocaleString() : v.toFixed(2));
@@ -403,6 +411,7 @@ function fst(c){
 function marc(it){
   const j = judged(it);
   const keep = c => { const k = keptBy(it,c.l);
+    if (S.scope==='sug') return it.sug ? it.sug.includes(c.l) : k.length>0;
     if (S.scope==='any') return k.length>0;
     if (S.scope==='all') return k.length>0 && k.length===j.length;
     return k.some(m=>m.key===S.scope); };
@@ -418,7 +427,7 @@ function marc(it){
 }
 function candRow(c, it){
   const k = keptBy(it, c.l), j = judged(it);
-  const cls = !k.length ? 'un' : j.length>1 ? (k.length===j.length?'all':'some') : 'solo';
+  const cls = (!k.length ? 'un' : j.length>1 ? (k.length===j.length?'all':'some') : 'solo') + (it.sug && k.length && !it.sug.includes(c.l) ? ' aside' : '');
   const lab = /^https?:\/\//i.test(c.u||'') ? `<a href="${esc(c.u)}" target="_blank" rel="noopener">${esc(c.l)}</a>` : esc(c.l);
   const w = c.fin==null ? 0 : Math.min(100, c.fin / (it._max||1) * 100);
   const why = k.map(m => `<div class="why">${pill(m.key)} ${esc(it.res[m.key].why[c.l] || '')}</div>`).join('');
@@ -441,19 +450,23 @@ function renderMain(){
     const r = it.res[m.key];
     if (!r) return `<span class="ms">${pill(m.key)} not run</span>`;
     const bad = !JUDGED.includes(r.s);
-    const txt = r.s==='ok' ? `${r.inc.length} kept` : r.s==='empty' ? 'judged: none fit' : r.s==='rejected' ? 'answer rejected (failed the word-for-word check; nothing kept)' : r.s==='error' ? 'server error; not judged' : r.s;
+    const txt = r.s==='ok' ? `${r.inc.length} kept` : r.s==='empty' ? 'judged: none fit' : r.s==='rejected' ? `answer rejected (${esc(r.err || 'failed the word-for-word check')}; nothing kept)` : r.s==='error' ? 'server error; not judged' : r.s;
     const lat = r.lat!=null ? ` · ${r.lat}s` : '';
-    const raw = bad && (r.raw || r.err) ? `<details><summary class="note">show what the model returned</summary><pre>${esc(r.err ? r.err + '\n\n' : '')}${esc(r.raw||'')}</pre></details>` : '';
+    const raw = bad && (r.raw || r.err) ? `<details><summary class="note">show what the model returned</summary><pre>${esc(r.err && r.s==='error' ? r.err + '\n\n' : '')}${esc(r.raw||'')}</pre></details>` : '';
     return `<span class="ms ${bad?'bad':''}">${pill(m.key)} ${txt}${lat}${raw}</span>`;
   }).join('') + '</div>';
   const kept = it.cands.filter(c => keptBy(it,c.l).length), rest = it.cands.filter(c => !keptBy(it,c.l).length);
-  h += '<ul class="cands">' + (kept.length ? kept.map(c => candRow(c,it)).join('') : '<li class="sep">No model selected a heading for this item.</li>');
+  const sug = it.sug ? kept.filter(c => it.sug.includes(c.l)) : kept, aside = it.sug ? kept.filter(c => !it.sug.includes(c.l)) : [];
+  h += '<ul class="cands">' + (it.sug ? `<li class="sep">Suggested: kept by at least ${V.min_votes} of the ${judged(it).length} models that judged this item</li>` : '')
+     + (sug.length ? sug.map(c => candRow(c,it)).join('') : `<li class="sep">${kept.length ? 'No heading has enough votes.' : 'No model selected a heading for this item.'}</li>`);
+  if (aside.length) h += `<li class="sep">Set aside: ${aside.length} heading${aside.length>1?'s':''} kept by only one model</li>` + aside.map(c => candRow(c,it)).join('');
   if (rest.length) h += S.unsel ? `<li class="sep">${rest.length} candidate${rest.length>1?'s':''} not selected by any model</li>` + rest.map(c => candRow(c,it)).join('')
                                 : `<li class="sep">${rest.length} candidate${rest.length>1?'s':''} not selected by any model (tick “show unselected candidates” above to list them)</li>`;
   h += '</ul>';
   const mc = marc(it);
-  const scopes = [['any','selected by any model']].concat(multi ? [['all','selected by every model that judged']] : [], multi ? M.map(m=>[m.key, 'selected by '+m.name]) : []);
-  if (!scopes.some(s=>s[0]===S.scope)) S.scope = 'any';
+  const scopes = (it.sug ? [['sug',`suggested (${V.min_votes}+ votes)`], ['any','selected by any model']] : [['sug','selected by any model']])
+    .concat(multi ? [['all','selected by every model that judged']] : [], multi ? M.map(m=>[m.key, 'selected by '+m.name]) : []);
+  if (!scopes.some(s=>s[0]===S.scope)) S.scope = 'sug';
   h += `<details class="marc" ${S.marcOpen?'open':''}><summary>MARC 650 lines (${mc.lines.length})</summary>
     ${scopes.length>1 ? `<div style="margin-top:8px"><select id="scope">${scopes.map(([k,l])=>`<option value="${esc(k)}" ${S.scope===k?'selected':''}>${esc(l)}</option>`).join('')}</select></div>` : ''}
     <pre>${esc(mc.lines.join('\n')) || '(none)'}</pre><button id="copy">Copy</button>

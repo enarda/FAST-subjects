@@ -128,3 +128,18 @@ def test_pre_050_run_without_collection_text_is_labeled_title_subjects(tmp_path)
     run = _make_run(tmp_path)
     by = {i["id"]: i for i in build_payload(run, items_dir=_harvest(tmp_path, None))["items"]}
     assert (by["i3"]["qsrc"], by["i3"]["abstract"]) == ("title_subjects", None)
+
+
+def test_vote_result_is_in_the_payload_only_with_three_judging_models(tmp_path):
+    run = _make_run(tmp_path)               # two models
+    assert all(i["sug"] is None for i in build_payload(run)["items"])
+    d = run / "m3"
+    d.mkdir()
+    items = {"i1": [_cand("A", 1), _cand("B", 2)]}
+    (d / "runlog.jsonl").write_text(json.dumps(_rec("m3", "i1", "Agreed item", "ok", items["i1"], ["B"])) + "\n",
+                                    encoding="utf-8")
+    p = build_payload(run)
+    by = {i["id"]: i for i in p["items"]}
+    assert by["i1"]["sug"] == ["A"]          # A: m1 + m2; B: m3 alone
+    assert by["i2"]["sug"] is None           # m3 has no record for i2
+    assert p["meta"]["vote"] == {"min_models": 3, "min_votes": 2}

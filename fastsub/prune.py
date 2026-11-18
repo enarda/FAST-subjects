@@ -105,7 +105,7 @@ _CONTEXT_LABELS = {
 
 def _format_context(ctx: ResolvedContext) -> str:
     if ctx.source == "none":
-        return "no established broader-term context -- judge from the label alone"
+        return "(no broader term)"   # v0.5.0: was a 10-word line repeated on most rows
     names = ", ".join(t["label"] for t in ctx.terms)
     return f"{_CONTEXT_LABELS[ctx.source]}: {names}"
 
@@ -276,6 +276,35 @@ def _parse_llm_output(raw: str, valid_labels: set[str]) -> list[dict] | None:
     return out
 
 
+# Phrases with which a rationale argues against the heading it is attached
+# to. Checked against all 813 kept answers of the 2026-10-21 runs: 35
+# answers matched (Qwen3.5 4B 27, Ministral 3 8B 6, Gemma 4 E4B 2) and every
+# match read as a self-rejection. Phrases that also occur in legitimate
+# rationales ("does not mention ... explicitly", "unrelated to") are left
+# out; each excluded one was fully covered by a listed phrase in that data.
+SELF_REJECTION_PHRASES = (
+    "incorrectly included", "incorrectly selected", "does not describe",
+    "does not genuinely", "selected only because", "is excluded",
+    "is not included", "not included because", "should not be included",
+    "should be excluded", "irrelevant", "does not fit", "not applicable",
+)
+
+
+def self_rejection(included: list[dict]) -> str | None:
+    """The first phrase from SELF_REJECTION_PHRASES found in any rationale,
+    or None. An answer that argues against its own picks is not trusted in
+    part: a model in that mode was annotating the candidate list rather
+    than selecting from it, and its positive-sounding entries are no more
+    reliable (2026-10-21: Qwen's "fits" entries on one such answer included
+    "United States in opera")."""
+    for entry in included:
+        text = entry["rationale"].lower()
+        for phrase in SELF_REJECTION_PHRASES:
+            if phrase in text:
+                return phrase
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Candidate-set persistence -- before any provider call
 # ---------------------------------------------------------------------------
@@ -324,7 +353,9 @@ class PruneOutcome:
       no_candidates -- nothing to prune, provider not called
       ok            -- >=1 heading survived
       empty         -- valid response, model included nothing
-      rejected      -- response failed strict validation (whole response dropped)
+      rejected      -- response failed strict validation, or a rationale argues
+                       against its own heading (whole response dropped;
+                       the reason is in `error`)
       error         -- transport / response-shape failure; item was NOT judged
 
     "empty" and "rejected"/"error" all yield zero results, but they mean
@@ -369,7 +400,12 @@ def prune_item_detailed(
     stats = dict(getattr(provider, "last_stats", {}) or {})
     included = _parse_llm_output(raw, set(by_label))
     if included is None:
-        return PruneOutcome([], "rejected", raw=raw, stats=stats)
+        return PruneOutcome([], "rejected", raw=raw, stats=stats,
+                            error="the answer did not match the candidate list")
+    phrase = self_rejection(included)
+    if phrase:
+        return PruneOutcome([], "rejected", raw=raw, stats=stats,
+                            error=f'a rationale argues against its own heading ("{phrase}")')
     if not included:
         return PruneOutcome([], "empty", raw=raw, stats=stats)
 
