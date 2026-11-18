@@ -25,7 +25,44 @@ from collections import Counter
 from itertools import combinations
 from pathlib import Path
 
+from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES
+
 _JUDGED = ("ok", "empty")   # statuses where the model actually made a judgment
+
+
+def suggested(recs: list[dict | None]) -> list[str] | None:
+    """The vote rule for one item, from each model's run-log record (None
+    where a model has no record). Returns None when the rule does not
+    apply -- fewer than VOTE_MIN_MODELS models judged the item -- and
+    otherwise the headings kept by at least VOTE_MIN_VOTES of them, in the
+    order they were first kept. An empty answer is a judgment and counts
+    toward the models; rejected and error do not."""
+    judged = [r for r in recs if r and r["status"] in _JUDGED]
+    if len(judged) < VOTE_MIN_MODELS:
+        return None
+    votes = Counter(lab for r in judged for lab in dict.fromkeys(r["included"]))
+    order = dict.fromkeys(lab for r in judged for lab in r["included"])
+    return [lab for lab in order if votes[lab] >= VOTE_MIN_VOTES]
+
+
+def vote_summary(logs: dict[str, list[dict]]) -> str:
+    """How the vote rule sorted this run's headings."""
+    by = {name: {r["item_id"]: r for r in recs} for name, recs in logs.items()}
+    ids = sorted(set().union(*[set(d) for d in by.values()]))
+    voted = kept = sugg = 0
+    for i in ids:
+        recs = [by[n].get(i) for n in by]
+        s = suggested(recs)
+        if s is None:
+            continue
+        voted += 1
+        kept += len({lab for r in recs if r and r["status"] in _JUDGED for lab in r["included"]})
+        sugg += len(s)
+    return "\n".join([
+        f"| items voted on ({VOTE_MIN_MODELS}+ models judged) | items not voted on | headings kept by any model | suggested ({VOTE_MIN_VOTES}+ votes) | set aside |",
+        "|---:|---:|---:|---:|---:|",
+        f"| {voted} | {len(ids) - voted} | {kept} | {sugg} | {kept - sugg} |",
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -137,13 +174,20 @@ def write_disagreements(logs: dict[str, list[dict]], path: str | Path) -> int:
 _LEGEND = """\
 **Result columns.** *ok*: the model kept at least one heading. *empty*: the
 model judged that none of the candidates fit. *rejected*: the model's answer
-failed the word-for-word check against the candidate list and was discarded.
-*error*: the model server didn't answer. Only *ok* and *empty* are judgments.
+was discarded, either because it did not match the candidate list word for
+word or because one of its reasons argued against the heading it was given
+for. *error*: the model server didn't answer. Only *ok* and *empty* are
+judgments.
 
 **Agreement** compares the headings two models kept for the same item:
 1.00 means identical choices, 0.00 means no overlap. It measures
 consistency between models; correctness needs a cataloger.
-"""
+
+**Votes.** When at least {min_models} models judged an item, a heading is
+suggested if at least {min_votes} of them kept it; the others are set aside
+and still listed on the review page. With fewer judging models, every kept
+heading is suggested.
+""".format(min_models=VOTE_MIN_MODELS, min_votes=VOTE_MIN_VOTES)
 
 
 def load_run_dir(run_dir: str | Path) -> dict[str, list[dict]]:
@@ -166,6 +210,8 @@ def write_report(run_dir: str | Path, title: str = "") -> tuple[str, int]:
         table, warnings = agreement(logs)
         parts += [table, ""]
         parts += [f"> Warning: {w}" for w in warnings]
+    if len(logs) >= VOTE_MIN_MODELS:
+        parts += ["", vote_summary(logs), ""]
     parts += ["", _LEGEND]
     text = "\n".join(parts)
     (run_dir / "summary.md").write_text(text, encoding="utf-8")

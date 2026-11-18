@@ -113,6 +113,16 @@ PRUNE_MAX_TOKENS = 1024
 # impossible to generate.
 PRUNE_MAX_SELECTED = 10
 
+# Vote filter for multi-model runs (ruling 2026-11-18). Applied only when
+# at least VOTE_MIN_MODELS models judged the item (status ok or empty; a
+# rejected or errored answer is not a judgment and does not count). Then a
+# heading is suggested when at least VOTE_MIN_VOTES of them kept it; the
+# rest are listed as set aside. With fewer judging models every kept
+# heading is suggested: agreement between one or two small models was
+# judged too weak a signal to filter on.
+VOTE_MIN_MODELS = 3
+VOTE_MIN_VOTES = 2
+
 # Prompt is ~1.5-3k tokens (30 candidate lines + abstract). 8192 leaves
 # headroom and keeps KV cache small on an 8 GB card.
 PRUNE_CONTEXT_TOKENS = 8192

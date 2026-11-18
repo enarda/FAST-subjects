@@ -120,6 +120,16 @@ Prune prompt redrafted for 4–8B models, from the 2026-10-21 three-model runs (
 - Tests: 139 passed, 6 skipped. New `test_drum_tiers.py`, three `report_html` tier tests, and the end-to-end test's no-abstract item now carries a keyword and is checked for title-and-keyword retrieval.
 - Not run against the real index from this environment. The next `fastsub compare` is the first real-data test.
 
+**Prune and report (rulings of 2026-11-18).**
+
+- **Self-rejecting answers are `rejected`.** `prune.self_rejection` looks in each rationale for a phrase from `SELF_REJECTION_PHRASES` ("incorrectly included", "does not describe", "is excluded", …). If one appears, the model's whole answer for the item is dropped, and the phrase is recorded in `PruneOutcome.error`. A mismatched answer now also records its reason. The phrase list was checked against all 813 kept answers in the 2026-10-21 runs: it matches 35 (Qwen 27, Ministral 6, Gemma 2), and every match read as a self-rejection.
+- **Vote rule.** `prune_compare.suggested(recs)` applies only when at least `VOTE_MIN_MODELS` (3) models judged the item. A judgment is `ok` or `empty`; `rejected` and `error` don't count. A heading is then suggested at `VOTE_MIN_VOTES` (2) or more votes, and the rest are set aside. With fewer judging models, every kept heading stands. On the 2026-10-21 answers, before self-rejection: 2,259 kept headings, 1,175 suggested, 1,084 set aside.
+  - `summary.md` gains a vote table when three or more models ran.
+  - `review.html` lists suggested headings, then set-aside ones (dimmed), and the MARC lines default to "suggested (2+ votes)".
+- **Context line.** A candidate with no broader or related term now reads `(no broader term)`.
+- **Review text.** The page and the summary legend describe `rejected` by its recorded reason.
+- Tests: 149 passed, 6 skipped. New `test_votes.py`, four prune tests, and one `report_html` vote test. The page was driven in headless Chrome on the rebuilt 2026-10-21 Library Award page with no script errors.
+
 ## Changes in 0.3.0
 
 - **`report_html.py`** writes `review.html` into the run folder. `build_payload(run_dir, title, items_dir)` reads `RUN.json`, each model's `runlog.jsonl` and `candidate_sets.jsonl`, and the item records (abstract, subjects, DRUM link); `write_html` embeds that payload as JSON (`</` escaped as `<\\/`) in one HTML file with inline CSS and JS, no network calls, light and dark themes. Item categories: agree / split / problem / none, computed from the per-model `PruneOutcome.status` and kept labels. Model display names come from `providers.PROFILES` and abstract and tier context from `drum`; both lookups are wrapped so a missing piece degrades the page and never stops it.

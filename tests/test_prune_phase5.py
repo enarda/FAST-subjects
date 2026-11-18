@@ -295,3 +295,41 @@ def test_write_candidate_sets_round_trip(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ---------------------------------------------------------------------------
+# v0.5.0: self-rejecting answers, short context line
+# ---------------------------------------------------------------------------
+
+from fastsub.prune import prune_item_detailed  # noqa: E402
+
+
+def test_answer_whose_rationale_argues_against_its_heading_is_rejected_whole():
+    # Shape from the 2026-10-21 Qwen run: a "fits" entry beside a self-rejection.
+    candidates = [_candidate(label="Gay rights"), _candidate(label="Lavender oil")]
+    raw = json.dumps([
+        {"label": "Gay rights", "rationale": "The paper analyzes discrimination against gay employees."},
+        {"label": "Lavender oil", "rationale": "This heading was incorrectly included as it refers to a fragrance."},
+    ])
+    out = prune_item_detailed({"title": "T"}, candidates, {}, FakeProvider(raw))
+    assert out.status == "rejected" and out.results == []
+    assert '"incorrectly included"' in out.error
+
+
+def test_ordinary_rationale_passes_the_self_rejection_check():
+    candidates = [_candidate(label="Deafness in children")]
+    raw = json.dumps([{"label": "Deafness in children",
+                       "rationale": "cochlear implants for children within the Deaf community"}])
+    out = prune_item_detailed({"title": "T"}, candidates, {}, FakeProvider(raw))
+    assert out.status == "ok" and out.error is None
+
+
+def test_mismatched_answer_records_its_reason():
+    out = prune_item_detailed({"title": "T"}, [_candidate(label="A")], {},
+                              FakeProvider(json.dumps([{"label": "Z", "rationale": "r"}])))
+    assert out.status == "rejected" and "candidate list" in out.error
+
+
+def test_no_broader_term_context_line_is_short():
+    prompt = build_prune_prompt({"title": "T"}, [_candidate(label="A", broader=[], related=[])], {})
+    assert '1. "A" -- (no broader term)' in prompt
