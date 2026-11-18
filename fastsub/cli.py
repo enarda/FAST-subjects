@@ -260,7 +260,7 @@ def _need_setup(ws: Workspace, args: argparse.Namespace, yes: bool) -> None:
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    from .drum import compose_query_input, load_drum_item
+    from .drum import load_drum_item
     from .harvest import item_paths
     from .indexing import load_index
     from .prune import prune_batch
@@ -290,7 +290,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print(f"Finding candidate headings for {len(paths)} items...")
     batch = []
     for p in paths:
-        item = compose_query_input(load_drum_item(p), coll)
+        item = load_drum_item(p)
         batch.append((item, retrieve_for_item(item, vectorizer, matrix, terms)))
 
     run_dir = ws.new_run_dir(coll["name"] or coll["id"])

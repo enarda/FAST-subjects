@@ -414,7 +414,8 @@ def prune_batch(
     provider   -- a ready-made instance; overrides provider_name (use this
                   to pass endpoint / constrain / sampling overrides)
     run_log    -- JSONL path; one record per item with status, included
-                  labels, raw completion, candidate digest and provider
+                  labels, raw completion, candidate digest, query_source
+                  (v0.5.0: the text tier the run actually used) and provider
                   stats (latency, tokens, finish_reason). This is what
                   prune_compare reads.
     progress   -- called after each item as progress(done, total, outcome);
@@ -442,6 +443,7 @@ def prune_batch(
                 log_fh.write(json.dumps({
                     "item_id": item["uuid"],
                     "item_title": item.get("title"),
+                    "query_source": item.get("query_source"),
                     "provider": provider_id,
                     "status": outcome.status,
                     "n_candidates": len(candidates),

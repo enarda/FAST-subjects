@@ -9,10 +9,11 @@ revision doc names, side by side:
 Usage (from the directory that contains fastsub/):
   python -m fastsub.verify_phase4_revisions \
       --before-index OLD_INDEX_DIR --after-index NEW_INDEX_DIR \
-      --harvest-dir harvest/ --collection-json collection.json [--limit N]
+      --harvest-dir harvest/ [--limit N]
 
---harvest-dir holds <handle>/*.json as in the Phase 4 test; items with no
-usable text resolve against --collection-json (a DSpace collection object).
+--harvest-dir holds <handle>/*.json as in the Phase 4 test. Items with no
+usable text are searched on title and keywords (v0.5.0); --collection-json is
+still accepted and ignored.
 Also prints the labels left unretrievable by stop-word removal in the new
 index, and a stop-word-edge table (how often each of will/can/own/over/under/
 no/not occurs in labels, for the pending R1 decision).
@@ -28,12 +29,11 @@ from __future__ import annotations
 import argparse
 import collections
 import glob
-import json
 import re
 from pathlib import Path
 
 from .constants import CANDIDATE_TOP_N, MAX_PER_BASE_LABEL, RERANK_BETA
-from .drum import collection_from_json, compose_query_input, load_drum_item
+from .drum import load_drum_item
 from .indexing import _STOP_WORDS, load_index, unretrievable_terms
 from .retrieve import retrieve_for_item
 
@@ -77,12 +77,13 @@ def signals(sets: dict[str, list]) -> dict:
     }
 
 
-def load_items(harvest_dir: str, collection_json: str, limit: int | None) -> list[dict]:
-    coll = collection_from_json(json.loads(Path(collection_json).read_text(encoding="utf-8")))
+def load_items(harvest_dir: str, collection_json: str | None, limit: int | None) -> list[dict]:
+    # collection_json is accepted for command-line compatibility; since
+    # v0.5.0 no item text is taken from the collection.
     paths = sorted(glob.glob(str(Path(harvest_dir) / "*" / "*.json")))
     if limit:
         paths = paths[:limit]
-    return [compose_query_input(load_drum_item(p), coll) for p in paths]
+    return [load_drum_item(p) for p in paths]
 
 
 def run(items, index_dir, **kw) -> dict[str, list]:
@@ -97,7 +98,7 @@ def main() -> None:
     ap.add_argument("--before-index", required=True)
     ap.add_argument("--after-index", required=True)
     ap.add_argument("--harvest-dir", required=True)
-    ap.add_argument("--collection-json", required=True)
+    ap.add_argument("--collection-json", default=None, help="ignored since v0.5.0")
     ap.add_argument("--limit", type=int)
     a = ap.parse_args()
 

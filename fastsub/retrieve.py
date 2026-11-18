@@ -26,7 +26,6 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 from .constants import (
     CANDIDATE_TOP_N,
-    COLLECTION_FALLBACK_WEIGHT,
     MAX_PER_BASE_LABEL,
     QUERY_WEIGHTS,
     RERANK_BETA,
@@ -106,10 +105,7 @@ def compose_query(item: dict, weights: dict[str, int] = QUERY_WEIGHTS) -> str:
     if item.get("subjects"):
         parts.extend(["; ".join(item["subjects"])] * weights.get("subjects", 1))
     if item.get("abstract"):
-        w = weights.get("abstract", 1)
-        if item.get("query_source") == "collection_description":
-            w = round(w * COLLECTION_FALLBACK_WEIGHT)
-        parts.extend([item["abstract"]] * max(w, 0))
+        parts.extend([item["abstract"]] * max(weights.get("abstract", 1), 0))
     return ". ".join(parts)
 
 

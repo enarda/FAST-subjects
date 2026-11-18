@@ -4,7 +4,7 @@ Two layers:
   1. Unit tests on compose_query / rerank_by_usage as pure functions —
      no index involved, weight arithmetic checked directly.
   2. Integration smoke test: all 99 real Archaeology in Annapolis items
-     (harvest.zip) through load_drum_item -> compose_query_input ->
+     (harvest.zip) through load_drum_item ->
      retrieve_for_item, against the 20-record sample fixture index.
      Proves the plumbing, not retrieval quality — the fixture index is
      20 unrelated FAST terms, not the real vocabulary.
@@ -26,36 +26,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root -> 
 
 import pytest
 
-from fastsub.constants import COLLECTION_FALLBACK_WEIGHT, QUERY_WEIGHTS, RERANK_BETA
-from fastsub.drum import compose_query_input, load_drum_item
+from fastsub.constants import QUERY_WEIGHTS, RERANK_BETA
+from fastsub.drum import load_drum_item
 from fastsub.indexing import build_tfidf_index, load_normalized_jsonl
 from fastsub.retrieve import compose_query, rerank_by_usage, retrieve_for_item
 
 HARVEST_DIR = Path("/home/claude/harvest_extract/harvest")
 SAMPLE_JSONL = Path("/home/claude/fast_topical_sample.jsonl")
-
-# Real collection abstract, fetched from the public DRUM collection page
-# (drum.lib.umd.edu/collections/8ba7633f-3468-4118-8467-955ad2faf2db) since
-# the REST API isn't reachable from this sandbox. This is what
-# load_drum_collection() would return in the field.
-REAL_COLLECTION = {
-    "id": "8ba7633f-3468-4118-8467-955ad2faf2db",
-    "name": "Archaeology in Annapolis",
-    "description": (
-        "Archaeology in Annapolis was a city-wide excavation of Maryland's "
-        "capital city whose purpose was to recover and teach with the below "
-        "ground remains of materials from the 1680's to today. Archaeology "
-        "in Annapolis is a part of the Department of Anthropology of the "
-        "University of Maryland, College Park and has been, and in some "
-        "cases remains, partners with Historic Annapolis Foundation, the "
-        "Banneker-Douglass Museum, Kunta Kinte-Alex Haley Foundation, and "
-        "the City of Annapolis. The project was begun in 1981 and continues "
-        "to work in the City and to excavate on Maryland's Eastern Shore. "
-        "The project works to provide understanding of the many peoples who "
-        "have made up the City in the past and present."
-    ),
-}
-
 
 # ---------------------------------------------------------------------------
 # Unit: compose_query
@@ -75,16 +52,10 @@ def test_compose_query_weights_title_subjects_abstract():
     assert parts.count("A") == QUERY_WEIGHTS["abstract"] == 1
 
 
-def test_compose_query_collection_fallback_weight_applied():
-    item = {
-        "title": "T",
-        "subjects": [],
-        "abstract": "COLDESC",
-        "query_source": "collection_description",
-    }
-    q = compose_query(item)
-    expected_w = round(QUERY_WEIGHTS["abstract"] * COLLECTION_FALLBACK_WEIGHT)
-    assert q.split(". ").count("COLDESC") == expected_w
+def test_compose_query_title_subjects_tier_uses_title_and_keywords_only():
+    # v0.5.0: no collection text is substituted for an item with no abstract.
+    item = {"title": "T", "subjects": ["S1"], "abstract": None, "query_source": "title_subjects"}
+    assert compose_query(item).split(". ") == ["T"] * 3 + ["S1"] * 2
 
 
 def test_compose_query_missing_fields_omitted():
@@ -148,13 +119,12 @@ def test_full_path_against_real_harvest():
     paths = sorted(glob.glob(str(HARVEST_DIR / "*" / "*.json")))
     assert len(paths) == 99
 
-    source_counts = {"item_abstract": 0, "item_description": 0, "collection_description": 0}
+    source_counts = {"item_abstract": 0, "item_description": 0, "title_subjects": 0}
     total_candidates = 0
     sample_by_tier = {}
 
     for p in paths:
         item = load_drum_item(p)
-        item = compose_query_input(item, REAL_COLLECTION)
         source_counts[item["query_source"]] = source_counts.get(item["query_source"], 0) + 1
 
         candidates = retrieve_for_item(item, vectorizer, tfidf_matrix, records, top_n=30)
@@ -175,7 +145,7 @@ def test_full_path_against_real_harvest():
     # Matches the todo's recorded full-collection distribution exactly
     assert source_counts["item_abstract"] == 87
     assert source_counts["item_description"] == 1
-    assert source_counts["collection_description"] == 11
+    assert source_counts["title_subjects"] == 11
 
     print(f"\n99/99 items processed, {total_candidates} total candidates returned")
     for tier, (item, candidates) in sample_by_tier.items():
