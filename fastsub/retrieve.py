@@ -1,0 +1,254 @@
+"""Phase 4 — Retrieve.
+
+compose_query -> search_tfidf -> usage-weighted rerank -> per-base_label cap
+-> top-N candidates.
+
+search_tfidf was lifted from lcgft.retrieval (MIT, same author) so this
+package has no external dependency. It carries the lexical_score <= 0 hard
+gate and the facet-filter hook (dead path in v1, left wired). See
+search_tfidf's docstring for what changed in the lift, and
+fast-subject-assistant-todo.md, Phase 4.
+
+v0.4.0: cap_per_base_label() added between rerank and truncation
+(phase4-retrieval-revisions.md, R3).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from scipy import sparse
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+from .constants import (
+    CANDIDATE_TOP_N,
+    COLLECTION_FALLBACK_WEIGHT,
+    MAX_PER_BASE_LABEL,
+    QUERY_WEIGHTS,
+    RERANK_BETA,
+)
+
+# How many candidates to pull from search_tfidf before reranking. Must be
+# larger than CANDIDATE_TOP_N: the usage rerank is a monotonic >=1x boost
+# (never demotes), so a lower-lexical/high-usage term outside a top-30
+# lexical cut could belong in the final top-30 after rerank. Retrieving a
+# wider pool first, then reranking, then truncating avoids that cutoff
+# artifact. 100 is a generous multiple of 30 for a corpus this small; revisit
+# if the real FAST index (Phase 2) makes this a latency concern. Since
+# v0.4.0 the pool also backfills slots freed by the per-base_label cap.
+RETRIEVAL_POOL_N = 100
+
+
+# ---------------------------------------------------------------------------
+# Lexical search
+# ---------------------------------------------------------------------------
+
+def _facet_matches(term: dict, facet_filter: list[str] | None) -> bool:
+    if not facet_filter:
+        return True
+    return term.get("facet") in facet_filter
+
+
+def search_tfidf(
+    query: str,
+    vectorizer: TfidfVectorizer,
+    tfidf_matrix: sparse.spmatrix,
+    terms: list[dict],
+    top_n: int = 15,
+    facet_filter: list[str] | None = None,
+) -> list[tuple[dict, float]]:
+    """Cosine-similarity search over the TF-IDF index. Returns up to top_n
+    (term, lexical_score) pairs, best first. Terms scoring <= 0 are never
+    returned: that is the hard gate the usage rerank relies on.
+
+    Lifted from lcgft.retrieval.search_tfidf + _filter_and_rank. Two
+    changes, both deliberate:
+      - `discipline_filter` (matched term["disciplines"], a key FAST terms
+        never carry, so any non-empty filter returned nothing) became
+        `facet_filter`, matched against term["facet"], which FAST terms do
+        carry. The todo's "facet filter left wired as a dead path" hook is
+        now functional if ever switched on; with the default None the
+        behavior is identical to before.
+      - `include_deprecated` and its is_deprecated() check were dropped.
+        LCGFT's default (True) made it a no-op here, and FAST deleted
+        records never enter the index (excluded at build time).
+    """
+    query_vec = vectorizer.transform([query])
+    scores = cosine_similarity(query_vec, tfidf_matrix).flatten()
+    ranked = np.argsort(scores)[::-1]
+
+    hits: list[tuple[dict, float]] = []
+    for idx in ranked:
+        score = float(scores[idx])
+        if score <= 0:
+            continue
+        term = terms[int(idx)]
+        if not _facet_matches(term, facet_filter):
+            continue
+        hits.append((term, score))
+        if len(hits) >= top_n:
+            break
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Query composition
+# ---------------------------------------------------------------------------
+
+def compose_query(item: dict, weights: dict[str, int] = QUERY_WEIGHTS) -> str:
+    parts: list[str] = []
+    if item.get("title"):
+        parts.extend([item["title"]] * weights.get("title", 1))
+    if item.get("subjects"):
+        parts.extend(["; ".join(item["subjects"])] * weights.get("subjects", 1))
+    if item.get("abstract"):
+        w = weights.get("abstract", 1)
+        if item.get("query_source") == "collection_description":
+            w = round(w * COLLECTION_FALLBACK_WEIGHT)
+        parts.extend([item["abstract"]] * max(w, 0))
+    return ". ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Usage-weighted rerank
+# ---------------------------------------------------------------------------
+
+def rerank_by_usage(
+    hits: list[tuple[dict, float]], beta: float = RERANK_BETA
+) -> list[tuple[dict, float, float]]:
+    """final = lexical * (1 + beta * log1p(usage_wc)).
+
+    Monotonic, non-decreasing in usage_wc — usage can only boost a term
+    already surfaced by lexical match, never introduce one lexical match
+    didn't find and never demote one below a lower-usage competitor with
+    higher lexical score by more than the boost allows.
+
+    hits are expected to already satisfy lexical_score > 0 (search_tfidf's
+    _filter_and_rank drops score <= 0 before this ever runs). The assert is
+    a defensive check on that invariant, not new filtering logic — the hard
+    gate itself lives upstream in search_tfidf().
+    """
+    reranked: list[tuple[dict, float, float]] = []
+    for term, lexical_score in hits:
+        assert lexical_score > 0, "hard gate violated upstream in search_tfidf"
+        usage_wc = term.get("usage_wc", 0) or 0
+        final_score = lexical_score * (1 + beta * math.log1p(usage_wc))
+        reranked.append((term, lexical_score, final_score))
+    reranked.sort(key=lambda t: t[2], reverse=True)
+    return reranked
+
+
+# ---------------------------------------------------------------------------
+# Per-base_label cap
+# ---------------------------------------------------------------------------
+
+def cap_per_base_label(
+    reranked: list[tuple[dict, float, float]],
+    max_per_base: int | None = MAX_PER_BASE_LABEL,
+    top_n: int = CANDIDATE_TOP_N,
+) -> list[tuple[dict, float, float]]:
+    """Walk the reranked list best-first, keep a row only while its
+    base_label has fewer than max_per_base rows already kept, stop at top_n.
+
+    Rank order is preserved; a skipped row is never revisited, so the cap
+    removes the lowest-ranked surplus of each base_label and the next-best
+    rows from other base_labels (pulled from the pool) fill the freed slots.
+    The set returned is the best top_n rows satisfying the cap, not a
+    top-N-then-delete. max_per_base of 0 or None disables the cap and
+    reduces to plain truncation.
+
+    base_label falls back to label when absent, the same default
+    retrieve_for_item() uses for FastCandidate.base_label.
+    """
+    if not max_per_base:
+        return reranked[:top_n]
+
+    kept: list[tuple[dict, float, float]] = []
+    seen: dict[str, int] = {}
+    for row in reranked:
+        term = row[0]
+        key = term.get("base_label") or term.get("label", "")
+        if seen.get(key, 0) >= max_per_base:
+            continue
+        seen[key] = seen.get(key, 0) + 1
+        kept.append(row)
+        if len(kept) >= top_n:
+            break
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# Candidate assembly
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FastCandidate:
+    """One suggested FAST heading for a DRUM item, carrying enough context
+    for both Phase 5 pruning and Phase 6 CSV output.
+
+    fast_id/base_label/subdivisions/related were added when Phase 5 was
+    built: the docstring above already claimed this dataclass carried
+    "enough context for Phase 5 pruning," but the constructor below was
+    dropping exactly the fields the base_label-join contingency needs
+    (base_label to do the join, related for the fallback tier after that).
+    slim_term_record() already produces all four; retrieve_for_item() just
+    wasn't passing them through. Caught building prune.py, not by inspection."""
+    label: str
+    uri: str
+    facet: str
+    lexical_score: float
+    usage_wc: int
+    final_score: float
+    broader: list[dict] = field(default_factory=list)
+    fast_id: str = ""
+    base_label: str = ""
+    subdivisions: list[str] = field(default_factory=list)
+    related: list[dict] = field(default_factory=list)
+
+
+def retrieve_for_item(
+    item: dict,
+    vectorizer: Any,
+    tfidf_matrix: Any,
+    terms: list[dict],
+    top_n: int = CANDIDATE_TOP_N,
+    pool_n: int = RETRIEVAL_POOL_N,
+    weights: dict[str, int] = QUERY_WEIGHTS,
+    beta: float = RERANK_BETA,
+    max_per_base: int | None = MAX_PER_BASE_LABEL,
+) -> list[FastCandidate]:
+    """Full Phase 4 path for one DRUM item against a built FAST TF-IDF index."""
+    query = compose_query(item, weights)
+    if not query.strip():
+        return []
+
+    hits = search_tfidf(
+        query,
+        vectorizer,
+        tfidf_matrix,
+        terms,
+        top_n=pool_n,
+        facet_filter=None,  # dead path in v1, left wired
+    )
+    reranked = rerank_by_usage(hits, beta=beta)
+
+    return [
+        FastCandidate(
+            label=term["label"],
+            uri=term.get("uri", ""),
+            facet=term.get("facet", ""),
+            lexical_score=lexical,
+            usage_wc=term.get("usage_wc", 0) or 0,
+            final_score=final,
+            broader=term.get("broader", []),
+            fast_id=term.get("fast_id", ""),
+            base_label=term.get("base_label", term.get("label", "")),
+            subdivisions=term.get("subdivisions", []),
+            related=term.get("related", []),
+        )
+        for term, lexical, final in cap_per_base_label(reranked, max_per_base, top_n)
+    ]

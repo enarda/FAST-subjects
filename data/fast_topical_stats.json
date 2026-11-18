@@ -1,0 +1,56 @@
+{
+  "total": 486765,
+  "skipped": 0,
+  "by_facet": {
+    "topical": 486765
+  },
+  "by_status": {
+    "active": 440612,
+    "deleted": 46153
+  },
+  "coverage": {
+    "any_4XX_variant": 133218,
+    "any_5XX_relation": 163394,
+    "lcsh_id_via_750_ind2_0": 437729,
+    "nonzero_WC_usage": 408051,
+    "broader_via_$w_g": 147707,
+    "wikidata_qid_via_750_ind2_7": 61647
+  },
+  "headings": {
+    "simple": 198390,
+    "subdivided": 288375,
+    "subdivisions_per_heading": {
+      "1": 233196,
+      "2": 53020,
+      "3": 2115,
+      "4": 42,
+      "5": 2
+    }
+  },
+  "prune_context_risk": {
+    "simple_without_broader": 67045,
+    "active_records_with_no_broader": 293019,
+    "simple_with_broader": 131345,
+    "subdivided_without_broader": 272013,
+    "subdivided_with_broader": 16362
+  },
+  "relation_facet_distribution": {
+    "personal": 314,
+    "topical": 230156,
+    "geographic": 19721,
+    "corporate": 358,
+    "form_genre": 1352,
+    "chronological": 203,
+    "uniform_title": 97,
+    "meeting": 7
+  },
+  "wc_usage_distribution": {
+    "10-99": 183151,
+    "100-999": 83186,
+    "3-9": 84162,
+    "1-2": 57552,
+    "0": 78714
+  },
+  "elapsed_seconds": 48.4,
+  "source": "/home/claude/data/FASTTopical.marcxml"
+}

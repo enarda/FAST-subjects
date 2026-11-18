@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# built artifacts (regenerate with `fastsub setup`)
+vocabulary/
+runs/
+collections/
+*.marcxml
+*.marcxml.zip
+fast_topical.jsonl
+tfidf_matrix.npz
+vectorizer.pkl
+.DS_Store

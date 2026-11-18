@@ -1,0 +1,139 @@
+# FAST Subject Assistant: developer notes
+
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.3.0, 2026-09-30. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+
+## Pipeline status
+
+| Phase | Module | State |
+|---|---|---|
+| 1 Normalize | `parsing.py` | Validated against the real 486,765-record MARCXML |
+| 2 Index | `indexing.py` | 440,612 active records indexed (deleted excluded); `save_index`/`load_index` native |
+| 3 DRUM input | `drum.py`, `harvest.py` | Three-tier `query_source`; collections fetched from the DSpace 7 REST API |
+| 4 Retrieve | `retrieve.py` | `final = lexical × (1 + β·log1p(usage_wc))`, β = 0.15; pool 100 → top 30; `search_tfidf` native |
+| 5 Prune | `prune.py`, `providers.py`, `server.py`, `prune_compare.py` | Tested against a stand-in server; one live run (Qwen3.5 4B, 14 items, 2026-09-30, reported by the user) completed. Three-model comparison not run |
+| 5b Review page | `report_html.py` | 0.3.0. `review.html` per run; see Changes in 0.3.0 |
+| 6 Output (CSV) | — | Not built |
+| 7 Evaluate | — | Not built; `disagreements.csv` is the hand-check queue |
+
+## Layout
+
+```
+pyproject.toml      installs the `fastsub` command (fastsub.cli:main)
+fastsub/
+  cli.py            setup / compare / report / normalize; all prompting lives here
+  workspace.py      the workspace folder layout (~/FAST Subject Assistant or $FASTSUB_HOME)
+  fastdata.py       OCLC download, Phase 1+2 build, SOURCE.json provenance
+  harvest.py        DRUM link/handle parsing, collection resolve, paged item fetch (atomic rename)
+  server.py         llama-server start / health wait / stop; install help
+  constants.py      all tunables (weights, rerank beta, top-N, PRUNE_*)
+  parsing.py        Phase 1
+  indexing.py       Phase 2 (incl. save_index / load_index)
+  drum.py           Phase 3 (item tiers; collection_from_json)
+  retrieve.py       Phase 4 (incl. search_tfidf)
+  prune.py          Phase 5: context, prompt, validation, orchestration, run log
+  providers.py      Phase 5: model profiles, constrained decoding, serve_args
+  prune_compare.py  Phase 5: report (summary.md, disagreements.csv); calls report_html at the end of write_report
+  report_html.py    review.html: self-contained per-item page (payload builder + HTML template); python -m fastsub.report_html <run>
+  __main__.py       python -m fastsub == fastsub
+tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow (+ fake_llama_server.py)
+docs/               this file; phase5-local-model-comparison.md (decisions, open forks, GGUF sizes)
+data/               fast_topical_stats.json (Phase 1 stats), phase4_preview.csv (Phase 4 sample output)
+```
+
+`pip install -e ".[test]"` for development. No external packages beyond lxml, numpy, requests, scikit-learn, scipy.
+
+## Commands
+
+Every input is prompted when absent; every prompt has a flag so the commands can be scripted. `--yes` accepts all defaults; with no terminal attached, a missing required input aborts naming the flag.
+
+| Command | Flags |
+|---|---|
+| `fastsub setup` | `--fast-file PATH` (zip or marcxml, skips the download), `--rebuild`, `--home`, `--yes` |
+| `fastsub compare` | `--collection LINK\|UUID\|HANDLE`, `--models all\|k1,k2`, `--refresh`, `--gpu-layers N`, `--home`, `--yes`; testing: `--limit N`, `--no-schema`, `--set K=V` |
+| `fastsub report [RUN_DIR]` | defaults to the newest run with logs; rewrites summary.md and disagreements.csv, builds review.html when absent |
+| `python -m fastsub.report_html RUN_DIR` | builds (or rebuilds) `review.html` and prints the full traceback on failure |
+| `fastsub --version` | prints the installed version; first check when behavior differs from the source folder |
+| `fastsub normalize SRC [OUT]` | Phase 1 only (the old `python -m fastsub normalize`) |
+| `python -m fastsub.providers serve <profile>` | prints the llama-server command for running a server by hand |
+
+`compare` flow (0.3.0 ends with `_ensure_review`, then offers to open `review.html` in the browser): check llama-server → ensure index (offers setup) → resolve collection (confirm name) → fetch or reuse items → choose models → load index, retrieve once for all items → per model: start server on a free port, check `/v1/models` reports the alias, `prune_batch` with progress, stop → `RUN.json` → `write_report`. A model that fails to start is recorded as failed in `RUN.json` and skipped; Ctrl-C stops the server and keeps partial results.
+
+Environment: `FASTSUB_HOME` (workspace), `FASTSUB_LLAMA_SERVER` (path to llama-server when not on PATH).
+
+## Profiles (`providers.PROFILES`)
+
+| Profile | GGUF (`-hf`) | Sampling |
+|---|---|---|
+| `ministral-3-8b` | `unsloth/Ministral-3-8B-Instruct-2512-GGUF:UD-Q4_K_XL` (5.29 GB) | temperature 0.0 (card: below 0.1) |
+| `qwen3.5-4b` | `unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL` (2.91 GB) | card: 0.7 / top_p 0.8 / top_k 20 / presence_penalty 1.5; thinking off |
+| `gemma-4-e4b` | `unsloth/gemma-4-E4B-it-GGUF:UD-Q4_K_XL` (5.13 GB) | card: 1.0 / 0.95 / 64; thinking off |
+
+Server args (`serve_args`): `-hf <gguf> --jinja --no-mmproj -c 8192 -ngl <gpu_layers> --alias <profile> --host 127.0.0.1 --port <free>`. The profile key was renamed from `ministral-8b` in 0.2.0; `PRUNE_MODEL = "ministral-8b"` remains only for the legacy `local_ministral` provider.
+
+## Run folder
+
+```
+runs/<YYYY-MM-DD HHMM> <collection>/
+  RUN.json              version, collection, harvest record, FAST SOURCE.json, per-model gguf/sampling/status
+  summary.md            status table, pairwise agreement, legend
+  review.html           per-item view (0.3.0): abstract, candidates, each model's picks and rationales, MARC 650 generator
+  disagreements.csv     UTF-8 with BOM (Excel); item_title, drum_link, <model> result, <model> kept, item_id
+  <profile>/runlog.jsonl, candidate_sets.jsonl, server.log
+```
+
+Run-log records gained `item_title` in 0.2.0 (additive).
+
+## Tests
+
+```
+python -m pytest tests
+```
+
+**100 passed, 5 failed, 1 skipped** on this tree (0.2.0 had 96 passed; 0.3.0 adds 3 in `test_report_html.py` and 1 in `test_workflow.py`). The five failures and the skip are pre-existing tests (left unmodified) that hard-code absolute fixture paths:
+
+| Needs | Affected tests |
+|---|---|
+| `/home/claude/fast_topical_sample.jsonl` (20-record sample) | 4 in `test_indexing_phase2.py`; `test_retrieve_phase4.py::test_full_path_against_real_harvest` |
+| `/home/claude/harvest_extract/harvest` (99-item pilot harvest) | `test_retrieve_phase4.py::test_full_path_against_real_harvest` |
+| `/home/claude/data/FASTTopical.marcxml` | `test_parsing_phase1.py::test_all_sample_records_match_byte_for_byte` (skipped when absent) |
+
+`test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
+
+`test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.3.0
+
+- **`report_html.py`** writes `review.html` into the run folder. `build_payload(run_dir, title, items_dir)` reads `RUN.json`, each model's `runlog.jsonl` and `candidate_sets.jsonl`, and the item records (abstract, subjects, DRUM link); `write_html` embeds that payload as JSON (`</` escaped as `<\\/`) in one HTML file with inline CSS and JS, no network calls, light and dark themes. Item categories: agree / split / problem / none, computed from the per-model `PruneOutcome.status` and kept labels. Model display names come from `providers.PROFILES` and abstract and tier context from `drum`; both lookups are wrapped so a missing piece degrades the page and never stops it.
+- **Two entry points build the page, so a stale or partly replaced install still reports a reason.** `prune_compare.write_report` calls `write_html` inside try/except and logs a warning on failure. `cli._ensure_review` runs after it in `compare` and `report`: it returns the existing page, or builds one and prints `review.html could not be written: <ExceptionType>: <message>` with the `python -m fastsub.report_html` command for the full traceback. With an older `prune_compare.py` (no hook), `_ensure_review` alone produces the page.
+- `compare` offers to open the page in the default browser (`webbrowser`), or the results folder when the page could not be built.
+- Version bumped to 0.3.0 so `fastsub --version` identifies the running install.
+- **Install pitfall.** `pip install .` copies the package into site-packages. Edits in the source folder reach the `fastsub` command only after a reinstall; `python -m fastsub` from the source folder runs the source copy. Development installs use `pip install -e ".[test]"`.
+- The page records no decisions. The planned step 4 (accept/reject per heading, exported as the Phase 6 `decision` column and the Phase 7 ground-truth set) builds on `build_payload`.
+
+## Changes in 0.2.0
+
+- **Collection description bug fixed** (`drum.collection_from_json`). The pilot collection has no `dc.description.abstract`; its description is `dc.description`, stored as HTML. The old abstract-only read would have returned `None` against live DRUM, leaving all 11 tier-3 items with no text. The Phase 4 test missed it because its collection text was copied from the public page by hand. Now: abstract, else description, tags stripped and entities decoded.
+- LCGFT dependency removed: `save_index`/`load_index` and `search_tfidf` lifted from `lcgft` (MIT, same author). On-disk index format unchanged. `search_tfidf` differences: `facet_filter` matches `term["facet"]` (the old `discipline_filter` matched a key FAST terms lack); no-op `include_deprecated` dropped. Checked identical to the originals (ids and scores) on synthetic queries.
+- `prune_batch(progress=...)` callback (additive).
+- `prune_compare` lost its `run`/`report` argparse CLI (superseded by `cli.py`); gained `write_report`, `load_run_dir`, a legend, and title/link columns in the disagreement CSV.
+- `requirements.txt` removed; `pyproject.toml` is the single dependency list.
+
+## Open, not decided
+
+- **Sampling defaults.** Project rule is temperature 0.0; the Qwen and Gemma profiles carry their cards' values. `--set temperature=0` tests the alternative.
+- **Qwen `presence_penalty=1.5`** inside an enum-constrained array may bias sibling choice among long shared-prefix labels. A/B at 0.
+- **`__init__.py` exports** for the Phase 5 names (`PruneOutcome`, `prune_item_detailed`, `ProfileProvider`, `PROFILES`).
+- **Default provider.** `PRUNE_PROVIDER` stays `local_ministral` until the comparison settles one.
+
+## Not verified
+
+- No real llama.cpp build has run these profiles. Confirm on a live server: `-hf` downloads for all three GGUFs, `--no-mmproj`, `--jinja`, `--alias`, `/health` readiness, per-request `chat_template_kwargs`, and `response_format` json_schema with an array root.
+- The OCLC download (`fastsub setup` without `--fast-file`) and the live DRUM fetch have not executed from this build environment (both hosts blocked here); both are tested against mocks of the confirmed shapes.
+- Windows: `os.startfile`, process-group termination and `winget` install are untested.
+- The comparison itself (3 models × 99 items, plus a `--no-schema` ablation) has not been run.
+
+## Provenance
+
+Assembled from the project files as reconciled on 2026-09-30; 0.3.0 adds `report_html.py`, `tests/test_report_html.py`, the hook in `prune_compare.py`, `_ensure_review` and the browser prompt in `cli.py`, two assertions and one test in `test_workflow.py`, and the version string. `retrieve.py`, `__init__.py` and `test_prune_phase5.py` originate in the FAST-branch chat; `constants.py`, `prune.py`, `drum.py`, `indexing.py`, `retrieve.py` carry this session's additive or noted changes; `providers.py`, `prune_compare.py`, `cli.py`, `workspace.py`, `fastdata.py`, `harvest.py`, `server.py`, the new tests and both docs are new this session.
+
+FAST data: OCLC, ODC-By; attribution required in any writeup.

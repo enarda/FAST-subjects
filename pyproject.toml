@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-subject-assistant"
+version = "0.4.0"
+description = "Suggest FAST Topical subject headings for DRUM repository items"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "lxml",
+    "numpy",
+    "requests",
+    "scikit-learn",
+    "scipy",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+fastsub = "fastsub.cli:main"
+
+[tool.setuptools]
+packages = ["fastsub"]

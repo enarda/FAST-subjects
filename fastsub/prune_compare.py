@@ -1,0 +1,179 @@
+"""Phase 5 — model comparison report.
+
+Reads the per-model run logs a `fastsub compare` run leaves in its run
+folder and writes the files a reviewer opens:
+
+    summary.md          status rates, selection size, speed, agreement
+    disagreements.csv   one row per item where the models chose differently
+    review.html         per-item page: headings, rationales, MARC lines
+
+There is no ground truth yet (Phase 7), so the report measures behavior,
+not accuracy: how often each model produces a usable response, how much it
+selects, how fast, and how much the models agree. Disagreement rows are
+the hand-check queue.
+
+The run itself (retrieve once, then serve and prune each model in turn)
+lives in cli.py; this module is the analysis only.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import statistics
+from collections import Counter
+from itertools import combinations
+from pathlib import Path
+
+_JUDGED = ("ok", "empty")   # statuses where the model actually made a judgment
+
+
+# ---------------------------------------------------------------------------
+# report
+# ---------------------------------------------------------------------------
+
+def load_run_log(path: str | Path) -> list[dict]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def _pct(n: int, total: int) -> str:
+    return f"{100 * n / total:.0f}%" if total else "-"
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    return s[min(len(s) - 1, int(round(q * (len(s) - 1))))]
+
+
+def summarize(logs: dict[str, list[dict]]) -> str:
+    lines = [
+        "| model | items | ok | empty | rejected | error | mean kept | median s | slowest 5% s | mean out tok | truncated |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, recs in logs.items():
+        n = len(recs)
+        c = Counter(r["status"] for r in recs)
+        judged = [r for r in recs if r["status"] in _JUDGED]
+        kept = statistics.mean(r["n_included"] for r in judged) if judged else float("nan")
+        lat = [r["stats"]["latency_s"] for r in recs if r.get("stats", {}).get("latency_s") is not None]
+        toks = [r["stats"]["completion_tokens"] for r in recs if r.get("stats", {}).get("completion_tokens") is not None]
+        trunc = sum(1 for r in recs if r.get("stats", {}).get("finish_reason") == "length")
+        p50, p95 = _percentile(lat, 0.5), _percentile(lat, 0.95)
+        lines.append(
+            f"| {name} | {n} | {_pct(c['ok'], n)} | {_pct(c['empty'], n)} | "
+            f"{_pct(c['rejected'], n)} | {_pct(c['error'], n)} | {kept:.2f} | "
+            f"{p50 if p50 is not None else '-'} | {p95 if p95 is not None else '-'} | "
+            f"{f'{statistics.mean(toks):.0f}' if toks else '-'} | {trunc} |"
+        )
+    return "\n".join(lines)
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    return 1.0 if not a and not b else len(a & b) / len(a | b)
+
+
+def agreement(logs: dict[str, list[dict]]) -> tuple[str, list[str]]:
+    """Pairwise mean Jaccard over items both models actually judged, plus
+    warnings for items whose candidate digests differ between runs (the
+    comparison is only valid on identical input)."""
+    by = {name: {r["item_id"]: r for r in recs} for name, recs in logs.items()}
+    warnings: list[str] = []
+
+    for item_id in set().union(*[set(d) for d in by.values()]):
+        digests = {name: d[item_id]["candidate_digest"] for name, d in by.items() if item_id in d}
+        if len(set(digests.values())) > 1:
+            warnings.append(f"candidate sets differ across runs for item {item_id}: {digests}")
+
+    lines = ["| pair | items both judged | agreement (mean Jaccard) | one empty, other not |", "|---|---:|---:|---:|"]
+    for a, b in combinations(by, 2):
+        shared = [i for i in by[a] if i in by[b]
+                  and by[a][i]["status"] in _JUDGED and by[b][i]["status"] in _JUDGED]
+        if not shared:
+            lines.append(f"| {a} vs {b} | 0 | - | - |")
+            continue
+        js = [_jaccard(set(by[a][i]["included"]), set(by[b][i]["included"])) for i in shared]
+        split = sum(1 for i in shared if bool(by[a][i]["included"]) != bool(by[b][i]["included"]))
+        lines.append(f"| {a} vs {b} | {len(shared)} | {statistics.mean(js):.2f} | {split} |")
+    return "\n".join(lines), warnings
+
+
+ITEM_PAGE = "https://drum.lib.umd.edu/items/{uuid}"
+
+
+def write_disagreements(logs: dict[str, list[dict]], path: str | Path) -> int:
+    """One row per item where the judged models did not select identical
+    sets. Hand-check queue for Phase 7. Title and DRUM link come first so
+    the sheet is readable without looking anything up.
+
+    Written UTF-8 with a byte-order mark: Excel on Windows otherwise reads
+    FAST's diacritics as mojibake."""
+    by = {name: {r["item_id"]: r for r in recs} for name, recs in logs.items()}
+    names = list(by)
+    ids = sorted(set().union(*[set(d) for d in by.values()]))
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(["item_title", "drum_link"]
+                   + [f"{n} result" for n in names] + [f"{n} kept" for n in names] + ["item_id"])
+        for i in ids:
+            recs = [by[n].get(i) for n in names]
+            sets = [frozenset(r["included"]) for r in recs if r and r["status"] in _JUDGED]
+            if len(set(sets)) <= 1 and all(r and r["status"] in _JUDGED for r in recs):
+                continue
+            title = next((r.get("item_title") for r in recs if r and r.get("item_title")), "")
+            w.writerow(
+                [title, ITEM_PAGE.format(uuid=i)]
+                + [r["status"] if r else "missing" for r in recs]
+                + [" | ".join(r["included"]) if r else "" for r in recs]
+                + [i]
+            )
+            rows += 1
+    return rows
+
+
+_LEGEND = """\
+**Result columns.** *ok*: the model kept at least one heading. *empty*: the
+model judged that none of the candidates fit. *rejected*: the model's answer
+failed the word-for-word check against the candidate list and was discarded.
+*error*: the model server didn't answer. Only *ok* and *empty* are judgments.
+
+**Agreement** compares the headings two models kept for the same item:
+1.00 means identical choices, 0.00 means no overlap. It measures
+consistency between models; correctness needs a cataloger.
+"""
+
+
+def load_run_dir(run_dir: str | Path) -> dict[str, list[dict]]:
+    logs: dict[str, list[dict]] = {}
+    for p in sorted(Path(run_dir).glob("*/runlog.jsonl")):
+        recs = load_run_log(p)
+        logs[recs[0]["provider"] if recs else p.parent.name] = recs
+    return logs
+
+
+def write_report(run_dir: str | Path, title: str = "") -> tuple[str, int]:
+    """summary.md + disagreements.csv + review.html in run_dir. Returns
+    (summary text, disagreement row count)."""
+    run_dir = Path(run_dir)
+    logs = load_run_dir(run_dir)
+    if not logs:
+        raise FileNotFoundError(f"no run logs in {run_dir}")
+    parts = [f"# Model comparison{': ' + title if title else ''}", "", summarize(logs), ""]
+    if len(logs) > 1:
+        table, warnings = agreement(logs)
+        parts += [table, ""]
+        parts += [f"> Warning: {w}" for w in warnings]
+    parts += ["", _LEGEND]
+    text = "\n".join(parts)
+    (run_dir / "summary.md").write_text(text, encoding="utf-8")
+    n = write_disagreements(logs, run_dir / "disagreements.csv") if len(logs) > 1 else 0
+    try:
+        from .report_html import write_html
+        write_html(run_dir, title)
+    except Exception as exc:   # the page is a convenience; the summary and CSV are already written
+        import logging
+        logging.getLogger(__name__).warning("review.html was not written: %s", exc)
+    return text, n
