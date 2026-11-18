@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.0, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.1, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -34,8 +34,9 @@ fastsub/
   providers.py      Phase 5: model profiles, constrained decoding, serve_args
   prune_compare.py  Phase 5: report (summary.md, disagreements.csv); calls report_html at the end of write_report
   report_html.py    review.html: self-contained per-item page (payload builder + HTML template); python -m fastsub.report_html <run>
+  compare_dense.py  read-only proof: dense (sentence-embedding) retrieval vs TF-IDF on existing runs; optional extra [dense]
   __main__.py       python -m fastsub == fastsub
-tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow (+ fake_llama_server.py)
+tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense (+ fake_llama_server.py)
 docs/               this file; phase5-local-model-comparison.md (decisions, open forks, GGUF sizes)
 data/               fast_topical_stats.json (Phase 1 stats), phase4_preview.csv (Phase 4 sample output)
 ```
@@ -100,6 +101,17 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.5.1 (2026-11-18)
+
+Dense-retrieval comparison, a read-only proof outside the pipeline. Plan and decision record: `claude/dense-retrieval-todo.md` in the Claude project.
+
+- **`fastsub/compare_dense.py`** (`python -m fastsub.compare_dense RUN_DIR [RUN_DIR ...]`). Lifts the LCGFT tool's SBERT backend (`all-MiniLM-L6-v2`, L2-normalized embeddings, dot-product search) and asks what it retrieves for the items of existing runs. TF-IDF candidates come from `retrieve_for_item` and the 100-row pool from `search_tfidf`, exactly as `compare` produces them; votes come from `prune_compare.suggested`. Writes `<home>/dense-compare/<stamp>/`: `summary.md`, `additions.csv` (every dense-only heading, marked `pool_below_cut` or `not_retrieved`), `items.csv`, `COMPARE.json`.
+- **Embedding text.** `label`: label plus variants. `context`: plus broader labels, which `compose_text` leaves out of TF-IDF documents (they cross facets) but which are the only context a FAST label has for an embedding. `--text both` (default) builds and compares both. Item text is title, keywords and abstract once each: `compose_query`'s repetition is a TF-IDF device, and the model reads at most 256 word pieces (confirmed: `max_seq_length` 256, dimension 384).
+- **Cache.** `<home>/vocabulary/dense/<model>-<mode>/embeddings.npy` (float16) and `DENSE.json` (model, mode, record count, the index's FAST source SHA-256). A mismatch triggers a rebuild. Ranking always uses the float16 values, so a build run and a cached rerun are identical (an earlier draft ranked with float32 on the build run and differed from its rerun by one row; caught by diffing the two).
+- **Optional dependency.** `pip install -e ".[dense]"` adds `sentence-transformers` (and torch). The pipeline does not import the module.
+- **Proven on:** a workspace whose vocabulary is the 6,846 unique FAST records in the 2026-10-21 runs' candidate sets, with the 281 items rebuilt from the review payloads; real model on CPU, 8.3 s (label) and 13.2 s (context) to encode, whole run 38 s. Its numbers are not findings: a vocabulary made of TF-IDF candidates biases every comparison. The real run needs the full index.
+- Tests: `test_compare_dense.py` (7, stand-in encoder, no download). 156 passed, 6 skipped.
 
 ## Changes in 0.5.0 (2026-11-18)
 

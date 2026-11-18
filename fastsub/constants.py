@@ -7,7 +7,7 @@ instead of LLM rerank) and nothing here is meaningful to the LCGFT side.
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 # ---------------------------------------------------------------------------
 # Phase 3 — abstract-tier fallback
