@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.3.0, 2026-09-30. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.0, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -100,6 +100,16 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.5.0 (2026-11-18)
+
+Prune prompt redrafted for 4–8B models, from the 2026-10-21 three-model runs (Library Award for Undergraduate Research, UMD General Research Works, History Research Works; 281 items).
+
+- **`prune.build_prune_prompt`** order is item → candidates → task. Item fields are labeled `Title`, `Keywords`, `Abstract` (`(none)` when empty). Instructions are short and positive only: most candidates will not fit, one to five usually fit, choosing none is correct, and the rationale copies the item's own words. Removed: the FAST background sentence, the exclusion wording ("lexically close", "do not list exclusions"), and the `query_source` label. Qwen echoed the exclusion wording back as rejection rationales inside its kept list (64 of 823 kept headings; 52 of them in 4 answers that annotated nearly the whole list). `query_source` stays in the run data as the reviewer's confidence flag.
+- **`PRUNE_MAX_SELECTED = 10`** caps the constrained schema's `maxItems` (`providers.selection_schema`), so a whole-list answer cannot be generated. Gemma's largest answers ran 11–13. The cap applies to constrained decoding only; `_parse_llm_output` does not enforce it on `--no-schema` or legacy responses.
+- The response key stays `rationale`, so `report_html` and `prune_compare` read runs unchanged.
+- Tests: the three prompt tests now check the new contract (no exclusion vocabulary, section order, `Abstract: (none)`, no `query_source`); one schema test covers the cap. 133 passed, 6 skipped (0.4.0 tree: 130 passed, 6 skipped).
+- Not yet verified on a live `llama-server`. Compare it against the 2026-10-21 baseline (whole-list answers, self-exclusion rationales, boilerplate-only headings, empty rate) before deciding anything that depends on it.
 
 ## Changes in 0.3.0
 

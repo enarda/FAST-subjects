@@ -83,6 +83,13 @@ def test_schema_enum_and_maxitems_dedupes():
     assert s["maxItems"] == 2 and s["type"] == "array"
 
 
+def test_schema_maxitems_capped_at_prune_max_selected():
+    from fastsub.constants import PRUNE_MAX_SELECTED
+    labels = [f"h{i}" for i in range(30)]
+    assert selection_schema(labels)["maxItems"] == PRUNE_MAX_SELECTED == 10
+    assert len(selection_schema(labels)["items"]["properties"]["label"]["enum"]) == 30
+
+
 def test_qwen_body_matches_card():
     p = ProfileProvider(PROFILES["qwen3.5-4b"])
     b = p.build_body("hi", ["a"])

@@ -114,14 +114,25 @@ def _format_context(ctx: ResolvedContext) -> str:
 # Prompt construction -- positive inclusion framing
 # ---------------------------------------------------------------------------
 
-_INSTRUCTIONS = (
-    "Return JSON only: a list of objects, one per heading you are including. "
-    "Omit headings you are not including -- do not list exclusions or give "
-    "reasons for leaving a heading out. Each object: "
-    '{"label": "<copied verbatim from the numbered list below>", '
-    '"rationale": "<one sentence: why this heading genuinely describes the '
-    'item\'s subject matter>"}. If none of the candidates fit, return an '
-    "empty list: []. Never invent a label that is not in the numbered list."
+# v0.5.0 prompt, drafted for 4-8B models (2026-11-18). Item first,
+# candidates second, task last: small models weight what they read most
+# recently. Short sentences, positive instructions only. The 0.4.0 prompt
+# carried exclusion wording ("lexically close", "do not list exclusions")
+# that the 2026-10-21 runs echoed back as rejection rationales inside the
+# kept list; nothing here names a reason to leave a heading out. No FAST
+# background sentence and no query_source label: the model needs neither,
+# and query_source stays in the run data as the reviewer's confidence flag.
+_TASK = (
+    "TASK",
+    "Choose the headings that name what this item is about.",
+    "Most candidates will not fit. Usually one to five fit. "
+    "Choosing none is a correct answer.",
+    "For each heading you choose, copy the words from the item that show "
+    "it is about that subject.",
+    "Use only the title, keywords, and abstract above.",
+    'Answer in JSON: a list of {"label": "<heading copied exactly from the '
+    'list>", "rationale": "<the words from the item>"}. If you choose none, '
+    "answer [].",
 )
 
 
@@ -131,28 +142,21 @@ def build_prune_prompt(
     base_label_index: dict[str, list[dict]],
 ) -> str:
     lines = [
-        "You are selecting which candidate FAST (Faceted Application of "
-        "Subject Terminology) Topical subject headings genuinely describe "
-        "the subject matter of the repository item below. Include a "
-        "heading only if it fits; do not include a heading just because "
-        "it is lexically close to a word in the title or abstract.",
-        "",
+        "ITEM",
         f"Title: {item.get('title') or '(none)'}",
     ]
     if item.get("subjects"):
-        lines.append(f"Existing uncontrolled subject terms: {'; '.join(item['subjects'])}")
-    if item.get("abstract"):
-        source = item.get("query_source") or "unknown source"
-        lines.append(f"Abstract/description ({source}): {item['abstract']}")
+        lines.append(f"Keywords: {'; '.join(item['subjects'])}")
+    lines.append(f"Abstract: {item.get('abstract') or '(none)'}")
 
     lines.append("")
-    lines.append("Candidate headings:")
+    lines.append("CANDIDATE SUBJECT HEADINGS")
     for i, c in enumerate(candidates, 1):
         ctx = resolve_context(c, base_label_index)
         lines.append(f'{i}. "{c.label}" -- {_format_context(ctx)}')
 
     lines.append("")
-    lines.append(_INSTRUCTIONS)
+    lines.extend(_TASK)
     return "\n".join(lines)
 
 

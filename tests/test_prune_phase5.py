@@ -145,12 +145,32 @@ def test_resolve_context_none_when_everything_fails():
 # build_prune_prompt -- positive inclusion framing
 # ---------------------------------------------------------------------------
 
-def test_prompt_uses_inclusion_not_exclusion_framing():
+def test_prompt_uses_inclusion_framing_with_no_exclusion_vocabulary():
+    # v0.5.0: small models echoed the 0.4.0 exclusion wording back as
+    # rejection rationales inside the kept list. The prompt names what to
+    # keep, says an empty answer is correct, and names no reason to leave
+    # a heading out.
     item = {"title": "T", "subjects": [], "abstract": None, "query_source": None}
     candidates = [_candidate(label="A"), _candidate(label="B")]
     prompt = build_prune_prompt(item, candidates, base_label_index={})
-    assert "do not list exclusions" in prompt
-    assert "why this heading genuinely describes" in prompt
+    assert "Choose the headings that name what this item is about." in prompt
+    assert "Choosing none is a correct answer." in prompt
+    assert "copy the words from the item" in prompt
+    lowered = prompt.lower()
+    for phrase in ("lexically", "exclusion", "genuinely", "do not", "never"):
+        assert phrase not in lowered, phrase
+
+
+def test_prompt_orders_item_candidates_task():
+    item = {"title": "T", "subjects": ["k"], "abstract": "A.", "query_source": "item_abstract"}
+    prompt = build_prune_prompt(item, [_candidate(label="A")], base_label_index={})
+    assert prompt.index("ITEM") < prompt.index("CANDIDATE SUBJECT HEADINGS") < prompt.index("TASK")
+
+
+def test_prompt_marks_missing_abstract():
+    item = {"title": "T", "subjects": [], "abstract": None, "query_source": None}
+    prompt = build_prune_prompt(item, [_candidate()], base_label_index={})
+    assert "Abstract: (none)" in prompt
 
 
 def test_prompt_lists_every_candidate_label_verbatim():
@@ -169,9 +189,11 @@ def test_prompt_includes_item_context_when_present():
         "query_source": "item_abstract",
     }
     prompt = build_prune_prompt(item, [_candidate()], base_label_index={})
-    assert "slave quarters; Annapolis, MD" in prompt
-    assert "An excavation report." in prompt
-    assert "item_abstract" in prompt
+    assert "Keywords: slave quarters; Annapolis, MD" in prompt
+    assert "Abstract: An excavation report." in prompt
+    # v0.5.0: query_source stays in the run data (reviewer's confidence
+    # flag) and out of the prompt.
+    assert "item_abstract" not in prompt
 
 
 # ---------------------------------------------------------------------------

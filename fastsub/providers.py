@@ -48,6 +48,7 @@ import requests
 from .constants import (
     PRUNE_CONTEXT_TOKENS,
     PRUNE_LOCAL_ENDPOINT,
+    PRUNE_MAX_SELECTED,
     PRUNE_MAX_TOKENS,
     PRUNE_TEMPERATURE,
     PRUNE_TIMEOUT_SECONDS,
@@ -137,7 +138,11 @@ LEGACY_ALIASES = {"local_ministral"}
 # Constrained-output schema
 # ---------------------------------------------------------------------------
 
-def selection_schema(labels: list[str], max_rationale_chars: int = 300) -> dict:
+def selection_schema(
+    labels: list[str],
+    max_rationale_chars: int = 300,
+    max_items: int = PRUNE_MAX_SELECTED,
+) -> dict:
     """JSON schema for the prune response: an array of {label, rationale}
     where label is an enum over the exact candidate labels.
 
@@ -145,11 +150,12 @@ def selection_schema(labels: list[str], max_rationale_chars: int = 300) -> dict:
     contract and prune._parse_llm_output() unchanged. llama-server,
     Ollama and vLLM all accept array roots. uniqueItems is omitted (not
     supported by llama.cpp's grammar converter); _parse_llm_output()
-    already dedupes."""
+    already dedupes. maxItems is capped at max_items (PRUNE_MAX_SELECTED)
+    so the grammar cannot produce a whole-list answer."""
     unique = list(dict.fromkeys(labels))
     return {
         "type": "array",
-        "maxItems": len(unique),
+        "maxItems": min(len(unique), max_items),
         "items": {
             "type": "object",
             "properties": {
