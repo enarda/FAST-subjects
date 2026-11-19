@@ -122,6 +122,7 @@ Dense-retrieval comparison, a read-only proof outside the pipeline. Plan and dec
 - The matcher reproduces the 2026-11-18 mode-C audit exactly (378 vetoed rows, row for row) reading the OCLC zip directly. Proven end to end on the small candidate-record workspace (20 s, 17 s of it reading the Geographic file). Its matcher is the one the pipeline will take when the facet registry is built.
 - Writes `<home>/pool-audit/<stamp>/`: `summary.md`, `displaced.csv`, `crowding.csv`, `AUDIT.json`. No new dependencies.
 - Tests: `test_audit_pool.py` (5). Suite: 162 passed, 6 skipped.
+- Delivery note: PR #4 was merged with its first commit only; the run-name fix and `audit_pool` were pushed to its branch afterward and reached `main` through PR #5. Rule: before pushing to an existing PR's branch, check the PR is still open (`GET /pulls/N`, `state`); if it is merged or closed, open a new PR.
 
 ## Changes in 0.5.0 (2026-11-18)
 
