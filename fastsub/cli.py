@@ -124,6 +124,7 @@ def cmd_setup(args: argparse.Namespace, ws: Workspace | None = None) -> int:
                   f" (published {src.get('last_modified') or 'date unknown'}),"
                   f" {src.get('indexed_terms', 0):,} headings indexed")
         print("  To rebuild it from a fresh download: fastsub setup --rebuild")
+        _setup_dense(ws, yes)
         return 0
 
     fast_file = getattr(args, "fast_file", None)
@@ -168,8 +169,37 @@ def cmd_setup(args: argparse.Namespace, ws: Workspace | None = None) -> int:
     record = build_vocabulary(ws, source, provenance)
     print(f"Done in {_mins(time.monotonic() - t0)}. {record['indexed_terms']:,} headings are ready to search.")
     print(f"Files are in {ws.vocab_dir}")
+    _setup_dense(ws, yes)
     print("Next: fastsub compare")
     return 0
+
+
+def _setup_dense(ws: Workspace, yes: bool) -> None:
+    """Build the meaning-search (dense) embeddings when the optional install
+    is present and the cached ones are missing or stale."""
+    from . import dense
+
+    terms = json.loads((ws.index_dir / "metadata.json").read_text(encoding="utf-8"))["terms"]
+    if not dense.deps_available():
+        print("Optional: meaning search finds headings by meaning as well as by shared words. It needs one more")
+        print('install, pip install ".[dense]", and then fastsub setup again.')
+        return
+    ok, reason, _ = dense.cache_status(ws, len(terms))
+    if ok:
+        print("Meaning search is ready.")
+        return
+    print(f"Meaning search: {reason}.")
+    if not confirm(f"Build it now? It reads all {len(terms):,} headings once: about a minute with a graphics card, "
+                   "around ten without. The first time, it also downloads a 90 MB model.", assume_default=yes):
+        print("Skipped. Run fastsub setup again to build it; until then the tool searches by shared words only.")
+        return
+    try:
+        enc = dense.sbert_encoder()
+    except dense.DenseUnavailable as exc:
+        print(f"Meaning search could not start: {exc}")
+        return
+    dense.load_or_build_embeddings(ws, terms, enc, rebuild=True)
+    print("Meaning search is ready.")
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +296,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
     from .indexing import load_index
     from .prune import prune_batch
     from .prune_compare import write_report
-    from .retrieve import retrieve_for_item
+    from .constants import CANDIDATE_TOP_N, DENSE_POOL_N, MAX_PER_BASE_LABEL, RRF_K
+    from .dense import DenseUnavailable, open_dense
+    from .retrieve import RETRIEVAL_POOL_N, retrieve_for_item
     from .server import INSTALL_HELP, ModelServer, ServerError, find_llama_server
 
     ws = Workspace.open(args.home)
@@ -286,13 +318,23 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print("Loading the search index...")
     vectorizer, matrix, meta = load_index(str(ws.index_dir))
     terms = meta["terms"]
+    dense_index, dense_rec = None, {"enabled": False}
+    if args.no_dense:
+        dense_rec["reason"] = "turned off with --no-dense"
+    else:
+        try:
+            dense_index = open_dense(ws, len(terms))
+            dense_rec = {"enabled": True, **dense_index.record()}
+        except DenseUnavailable as exc:
+            dense_rec["reason"] = str(exc)
+    print("Meaning search: on" if dense_index else f"Meaning search: off ({dense_rec['reason']})")
 
     paths = item_paths(coll_dir)[: args.limit] if args.limit else item_paths(coll_dir)
     print(f"Finding candidate headings for {len(paths)} items...")
     batch = []
     for p in paths:
         item = load_drum_item(p)
-        batch.append((item, retrieve_for_item(item, vectorizer, matrix, terms)))
+        batch.append((item, retrieve_for_item(item, vectorizer, matrix, terms, dense=dense_index)))
 
     run_dir = ws.new_run_dir(coll["name"] or coll["id"])
     source = json.loads(ws.source_record.read_text(encoding="utf-8")) if ws.source_record.exists() else {}
@@ -304,6 +346,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "collection": {k: coll.get(k) for k in ("id", "name", "handle")},
         "harvest": harvest_rec,
         "fast_vocabulary": source,
+        "retrieval": {
+            "tfidf_pool": RETRIEVAL_POOL_N, "top_n": CANDIDATE_TOP_N, "max_per_base_label": MAX_PER_BASE_LABEL,
+            "dense": dense_rec,
+            **({"dense_pool": DENSE_POOL_N, "fusion": f"reciprocal rank fusion, k={RRF_K}"} if dense_index else {}),
+        },
         "constrained_output": not args.no_schema,
         "sampling_overrides": overrides,
         "models": {},
@@ -450,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     dev = c.add_argument_group("testing options")
     dev.add_argument("--limit", type=int, help="only the first N items")
     dev.add_argument("--no-schema", action="store_true", help="unconstrained output (ablation)")
+    dev.add_argument("--no-dense", action="store_true", help="word search only, without meaning search (baseline runs)")
     dev.add_argument("--set", action="append", metavar="K=V", help="sampling override, e.g. temperature=0")
     c.set_defaults(func=cmd_compare)
 

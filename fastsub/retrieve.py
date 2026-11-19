@@ -11,6 +11,11 @@ fast-subject-assistant-todo.md, Phase 4.
 
 v0.4.0: cap_per_base_label() added between rerank and truncation
 (phase4-retrieval-revisions.md, R3).
+
+v0.6.0: a second source. When a DenseIndex is passed, its top DENSE_POOL_N
+(sentence-embedding search, fastsub.dense) are fused with the reranked
+TF-IDF pool by reciprocal rank fusion (fuse_rrf) before the lift and cap.
+One entry point, one pool; without a DenseIndex the path is as before.
 """
 
 from __future__ import annotations
@@ -26,9 +31,11 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 from .constants import (
     CANDIDATE_TOP_N,
+    DENSE_POOL_N,
     MAX_PER_BASE_LABEL,
     QUERY_WEIGHTS,
     RERANK_BETA,
+    RRF_K,
 )
 
 # How many candidates to pull from search_tfidf before reranking. Must be
@@ -223,6 +230,49 @@ def cap_per_base_label(
 # Candidate assembly
 # ---------------------------------------------------------------------------
 
+def _key(term: dict) -> str:
+    return term.get("fast_id") or term.get("label", "")
+
+
+def fuse_rrf(
+    tfidf_rows: list[tuple[dict, float, float]],
+    dense_rows: list[tuple[dict, float]],
+    k: int = RRF_K,
+) -> tuple[list[tuple[dict, float, float]], dict[str, dict]]:
+    """Reciprocal rank fusion of the reranked TF-IDF pool and the dense hits.
+
+    Each heading scores the sum of 1 / (k + rank) over the lists it is in
+    (ranks from 1), so a heading both sources found rises above one either
+    found alone at the same rank. Returns rows shaped like rerank_by_usage's
+    (term, lexical_score, fused_score), best first, with lexical_score 0.0
+    for a heading only dense search found; and a map from fast_id to
+    {"tfidf": rank, "dense": rank, "dense_score": cosine} for whichever
+    applies. Ties break by TF-IDF rank, then dense rank, then label, so the
+    order is deterministic.
+    """
+    score: dict[str, float] = {}
+    rows: dict[str, list] = {}
+    src: dict[str, dict] = {}
+    for rank, (term, lexical, _final) in enumerate(tfidf_rows, 1):
+        key = _key(term)
+        if "tfidf" in src.get(key, {}):
+            continue
+        score[key] = score.get(key, 0.0) + 1.0 / (k + rank)
+        rows[key] = [term, lexical]
+        src.setdefault(key, {})["tfidf"] = rank
+    for rank, (term, cosine) in enumerate(dense_rows, 1):
+        key = _key(term)
+        if "dense" in src.get(key, {}):
+            continue
+        score[key] = score.get(key, 0.0) + 1.0 / (k + rank)
+        rows.setdefault(key, [term, 0.0])
+        src.setdefault(key, {}).update({"dense": rank, "dense_score": round(float(cosine), 4)})
+    big = len(tfidf_rows) + len(dense_rows) + 1
+    order = sorted(score, key=lambda key: (-score[key], src[key].get("tfidf", big), src[key].get("dense", big),
+                                           rows[key][0].get("label", "")))
+    return [(rows[key][0], rows[key][1], score[key]) for key in order], src
+
+
 @dataclass(frozen=True)
 class FastCandidate:
     """One suggested FAST heading for a DRUM item, carrying enough context
@@ -246,6 +296,11 @@ class FastCandidate:
     base_label: str = ""
     subdivisions: list[str] = field(default_factory=list)
     related: list[dict] = field(default_factory=list)
+    # 0.6.0: which source(s) found it and at what rank, e.g.
+    # {"tfidf": 4, "dense": 12, "dense_score": 0.61}. With fusion,
+    # final_score is the fused score and lexical_score is 0.0 for a heading
+    # only dense search found.
+    sources: dict = field(default_factory=dict)
 
 
 def retrieve_for_item(
@@ -258,12 +313,16 @@ def retrieve_for_item(
     weights: dict[str, int] = QUERY_WEIGHTS,
     beta: float = RERANK_BETA,
     max_per_base: int | None = MAX_PER_BASE_LABEL,
+    dense: Any = None,
+    dense_n: int = DENSE_POOL_N,
+    rrf_k: int = RRF_K,
 ) -> list[FastCandidate]:
-    """Full Phase 4 path for one DRUM item against a built FAST TF-IDF index."""
+    """Full retrieval path for one DRUM item: TF-IDF pool and usage rerank,
+    fused with dense hits when `dense` (a fastsub.dense.DenseIndex, or any
+    object with search(item, n) -> [(row, cosine)] over the same term rows)
+    is given; then lift_plain_headings and the cap inside cap_per_base_label;
+    then the top_n."""
     query = compose_query(item, weights)
-    if not query.strip():
-        return []
-
     hits = search_tfidf(
         query,
         vectorizer,
@@ -271,8 +330,16 @@ def retrieve_for_item(
         terms,
         top_n=pool_n,
         facet_filter=None,  # dead path in v1, left wired
-    )
+    ) if query.strip() else []
     reranked = rerank_by_usage(hits, beta=beta)
+    if dense is not None:
+        dense_rows = [(terms[i], cos) for i, cos in dense.search(item, dense_n)]
+        pool, src = fuse_rrf(reranked, dense_rows, rrf_k)
+    else:
+        pool = reranked
+        src = {_key(t): {"tfidf": r} for r, (t, _, _) in enumerate(reranked, 1)}
+    if not pool:
+        return []
 
     return [
         FastCandidate(
@@ -287,6 +354,7 @@ def retrieve_for_item(
             base_label=term.get("base_label", term.get("label", "")),
             subdivisions=term.get("subdivisions", []),
             related=term.get("related", []),
+            sources=src.get(_key(term), {}),
         )
-        for term, lexical, final in cap_per_base_label(reranked, max_per_base, top_n)
+        for term, lexical, final in cap_per_base_label(pool, max_per_base, top_n)
     ]
