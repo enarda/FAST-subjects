@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.1, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.2, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -102,6 +102,16 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.5.2 (2026-11-18)
+
+Three defects found by `audit_pool`'s first real run (2026-11-18 21:53, 281 items). **The index must be rebuilt** (`fastsub setup --rebuild --fast-file …`); `load_index` now refuses the old one.
+
+- **Tokenizer split FAST's subdivision separator wrongly.** `_TFIDF_PARAMS["token_pattern"]` was `\b\w[\w'-]*\b`, which keeps hyphens inside words and so read `--` as part of one: `Dung beetles--Ecology` indexed as `dung` + `beetles--ecology`, `Excavations (Archaeology)--Maryland--Annapolis` as `excavations`, `archaeology`, `maryland--annapolis`. The word before each `--` and every subdivision never matched an item's words (confirmed in a built vocabulary: thousands of `x--y` tokens). Now `\b\w[\w']*(?:-\w[\w']*)*\b`: single hyphens and apostrophes stay inside words (`self-esteem`, `women's`), a double hyphen separates. Applies to query text too (same vectorizer). Every retrieval number before 0.5.2 was measured with the old tokens.
+- **Stale index guard.** `load_index` raises `StaleIndexError` when the saved vectorizer's parameters differ from `_TFIDF_PARAMS` (`stale_params`); the CLI and both helpers print its message. P8 was a reminder; it is now a check.
+- **Plain headings displaced by their own subdivisions.** 312 plain headings in 187 of 281 items were in the 100-row pool and missing from the top 30 while their subdivisions were in it (63 removed by the cap, 249 outscored; in 247 the best subdivision's lexical score was higher). Examples: `Dung beetles` at rank 4 for "Dung Beetles and Microbial Decomposition", `Human trafficking` at rank 9 for "Human Trafficking", `Cochlear implants` at rank 4. `retrieve.lift_plain_headings` (called inside `cap_per_base_label`) moves each group's plain heading to the group's best position, so a capped group keeps its plain heading and its best two subdivisions. No index change. With the tokenizer fixed, `base_label` ×2 may no longer be needed; it stays until a rerun shows otherwise.
+- **Veto reads variants.** `audit_pool.vetoed` counts the label and variants as the candidate's text, since TF-IDF matched on both. Headings such as `Cooking, American--Western style`, none of whose label words occur in an item, had survived the veto in unrelated "United States" items.
+- Tests: `test_tokenization.py` (3), lift tests in `test_phase4_revisions.py` (3), variant veto in `test_audit_pool.py`. 168 passed, 6 skipped. Proven on the small candidate-record workspace: the old index is refused; after rebuilding, the audit runs clean and displacement is 0 (guaranteed by the lift; the informative rerun is on the real index).
 
 ## Changes in 0.5.1 (2026-11-18)
 

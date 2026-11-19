@@ -142,6 +142,43 @@ def rerank_by_usage(
 # Per-base_label cap
 # ---------------------------------------------------------------------------
 
+def _base_key(term: dict) -> str:
+    return term.get("base_label") or term.get("label", "")
+
+
+def lift_plain_headings(reranked: list[tuple[dict, float, float]]) -> list[tuple[dict, float, float]]:
+    """Move each base label's plain heading (the record whose label is the
+    base label itself, no subdivisions) up to its group's best position.
+
+    Subdivided records carry base_label x2 in their TF-IDF documents
+    (compose_text), so `X--Y` routinely outscores `X`; the cap then kept
+    three subdivisions and dropped `X`. On the 2026-10-21 items this removed
+    312 plain headings in 187 of 281 items, among them `Dung beetles` at rank
+    4 for "Dung Beetles and Microbial Decomposition" and `Human trafficking`
+    at rank 9 for "Human Trafficking" (pool audit, 2026-11-18). The plain
+    heading now rides with its best subdivision. Other rows keep their order;
+    rank order is no longer strictly score order for a lifted row.
+    """
+    first: dict[str, int] = {}
+    plain: dict[str, int] = {}
+    for i, (term, _, _) in enumerate(reranked):
+        key = _base_key(term)
+        first.setdefault(key, i)
+        if key not in plain and not term.get("subdivisions") and term.get("label") == key:
+            plain[key] = i
+    lift = {first[k]: i for k, i in plain.items() if i > first[k]}
+    if not lift:
+        return reranked
+    moved = set(lift.values())
+    out = []
+    for i, row in enumerate(reranked):
+        if i in lift:
+            out.append(reranked[lift[i]])
+        if i not in moved:
+            out.append(row)
+    return out
+
+
 def cap_per_base_label(
     reranked: list[tuple[dict, float, float]],
     max_per_base: int | None = MAX_PER_BASE_LABEL,
@@ -159,15 +196,20 @@ def cap_per_base_label(
 
     base_label falls back to label when absent, the same default
     retrieve_for_item() uses for FastCandidate.base_label.
+
+    Before the walk, lift_plain_headings() moves each group's plain heading
+    to the group's best position, so a capped group keeps its plain heading
+    and its best max_per_base - 1 subdivisions.
     """
     if not max_per_base:
         return reranked[:top_n]
+    reranked = lift_plain_headings(reranked)
 
     kept: list[tuple[dict, float, float]] = []
     seen: dict[str, int] = {}
     for row in reranked:
         term = row[0]
-        key = term.get("base_label") or term.get("label", "")
+        key = _base_key(term)
         if seen.get(key, 0) >= max_per_base:
             continue
         seen[key] = seen.get(key, 0) + 1

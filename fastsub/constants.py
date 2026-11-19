@@ -7,7 +7,7 @@ instead of LLM rerank) and nothing here is meaningful to the LCGFT side.
 
 from __future__ import annotations
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 # ---------------------------------------------------------------------------
 # Phase 3 — abstract-tier fallback
@@ -67,7 +67,9 @@ CANDIDATE_TOP_N = 30
 # into the top CANDIDATE_TOP_N. Subdivision sprawl otherwise fills the set
 # (one base_label held >=8 of 30 slots in 33/99 Annapolis items). Applied
 # after rerank and before truncation, so the RETRIEVAL_POOL_N pool backfills
-# the freed slots. 0 or None disables the cap.
+# the freed slots. 0 or None disables the cap. A group's plain heading (the
+# base label itself), when in the pool, takes one of its slots at the group's
+# best position (retrieve.lift_plain_headings, 0.5.2).
 MAX_PER_BASE_LABEL = 3
 
 

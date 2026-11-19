@@ -64,7 +64,7 @@ import numpy as np
 from .constants import CANDIDATE_TOP_N, __version__
 from .drum import load_drum_item
 from .harvest import ITEM_PAGE, item_paths
-from .indexing import load_index
+from .indexing import StaleIndexError, load_index
 from .prune_compare import load_run_dir, suggested
 from .retrieve import RETRIEVAL_POOL_N, compose_query, retrieve_for_item, search_tfidf
 from .workspace import Workspace
@@ -292,7 +292,10 @@ def run(run_dirs: list[Path], ws: Workspace, encoder: Encoder, model_name: str, 
         sys.exit(f"No search index in {ws.index_dir}. Run `fastsub setup` first.")
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     say("Loading the search index...")
-    vectorizer, tfidf, meta = load_index(str(ws.index_dir))
+    try:
+        vectorizer, tfidf, meta = load_index(str(ws.index_dir))
+    except StaleIndexError as exc:
+        sys.exit(str(exc))
     terms = meta["terms"]
     mats, dense_meta = {}, {}
     for m in modes:
