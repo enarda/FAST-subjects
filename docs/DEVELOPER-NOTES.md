@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.5.2, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.6.0, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -34,10 +34,11 @@ fastsub/
   providers.py      Phase 5: model profiles, constrained decoding, serve_args
   prune_compare.py  Phase 5: report (summary.md, disagreements.csv); calls report_html at the end of write_report
   report_html.py    review.html: self-contained per-item page (payload builder + HTML template); python -m fastsub.report_html <run>
-  compare_dense.py  read-only proof: dense (sentence-embedding) retrieval vs TF-IDF on existing runs; optional extra [dense]
+  dense.py          dense (sentence-embedding) retrieval: embedding text, cache, search, DenseIndex; optional extra [dense]
+  compare_dense.py  read-only proof: dense retrieval vs TF-IDF on existing runs (imports dense.py)
   audit_pool.py     read-only check: displaced main headings, and crowding under the mode-C Geographic veto (with a mask comparison)
   __main__.py       python -m fastsub == fastsub
-tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense, test_audit_pool (+ fake_llama_server.py)
+tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense, test_audit_pool, test_tokenization, test_fusion (+ conftest.py, fake_llama_server.py)
 docs/               this file; phase5-local-model-comparison.md (decisions, open forks, GGUF sizes)
 data/               fast_topical_stats.json (Phase 1 stats), phase4_preview.csv (Phase 4 sample output)
 ```
@@ -102,6 +103,19 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.6.0 (2026-11-18)
+
+Dense retrieval joins the pipeline, fused with TF-IDF (dense-retrieval plan, `claude/dense-retrieval-todo.md`; design approved 2026-11-18).
+
+- **`fastsub/dense.py`.** The one home for dense code: `embed_text` (label plus variants; `context` mode kept for `compare_dense`), `query_text` (title, keywords, abstract once each), the cache (`<home>/vocabulary/dense/<model>-<mode>/embeddings.npy` float16 + `DENSE.json`), `cache_status`, `load_or_build_embeddings`, `dense_search`, `DenseIndex`, `open_dense`. `open_dense` never builds; it raises `DenseUnavailable` with the reason (optional install missing; not built; stale against the vocabulary). `compare_dense` now imports these instead of carrying its own copies.
+- **Fusion** (`retrieve.fuse_rrf`, called from `retrieve_for_item` when `dense=` is given). Reciprocal rank fusion of the usage-reranked TF-IDF pool (`RETRIEVAL_POOL_N` = 100) and the dense top `DENSE_POOL_N` (50): score = Σ 1/(`RRF_K` + rank), `RRF_K` = 60. Ranks only, so TF-IDF scores and cosines are never compared. Ties break by TF-IDF rank, dense rank, label. Then `lift_plain_headings` and the cap, as before. A dense-only heading has `lexical_score` 0.0; `final_score` is the fused score. With `dense=None` the path is unchanged (all earlier retrieval tests pass untouched). An item with no title, keywords or abstract text for TF-IDF can still draw dense hits.
+- **`FastCandidate.sources`**: `{"tfidf": rank, "dense": rank, "dense_score": cosine}` for whichever applies; written to `candidate_sets.jsonl`; `review.html` tags *meaning match* (dense only) and *words + meaning* (both), with both ranks in the tooltip.
+- **`fastsub setup`** builds the embeddings when the `[dense]` extra is installed and the cache is missing or stale (`_setup_dense`), including on an already-set-up workspace, so existing users run `fastsub setup` once. A cache built by `compare_dense` in `label` mode is the same cache and is reused.
+- **`fastsub compare`** opens the dense index unless `--no-dense` (testing option, for baseline runs); prints `Meaning search: on` or `off (<reason>)`; `RUN.json` gains `retrieval`: TF-IDF pool, top N, cap, `dense` (`enabled`, model, text mode, record count, source checksum, build time; or `enabled: false` with the reason), and, when on, `dense_pool` and `fusion`.
+- **Tests:** `test_fusion.py` (6: RRF order and sources, determinism, fused retrieval, dense for text TF-IDF cannot use, lift and cap on the fused pool, `open_dense` reasons); `test_workflow.py` gains the CLI path (word search only with the reason, setup builds, fused compare records fusion and sources, `--no-dense`). `conftest.py` switches real dense off for every test (with the extra installed, `setup --yes` would otherwise download a model). 175 passed, 6 skipped.
+- **First contact:** `fastsub setup` on the small candidate-record workspace built the embeddings with the real model (6,846 records, 13.9 s, CPU); fused retrieval on real items lifted headings both searches found and dropped word-only noise (`Hop flea-beetle`, `Garbage as feed` for the hip hop paper). The trial on the full index is the measurement.
+- **Defaults** (`constants.py`): `DENSE_MODEL` all-MiniLM-L6-v2, `DENSE_TEXT_MODE` label, `DENSE_POOL_N` 50, `RRF_K` 60.
 
 ## Changes in 0.5.2 (2026-11-18)
 

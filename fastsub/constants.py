@@ -7,7 +7,7 @@ instead of LLM rerank) and nothing here is meaningful to the LCGFT side.
 
 from __future__ import annotations
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 # ---------------------------------------------------------------------------
 # Phase 3 — abstract-tier fallback
@@ -128,3 +128,23 @@ VOTE_MIN_VOTES = 2
 # Prompt is ~1.5-3k tokens (30 candidate lines + abstract). 8192 leaves
 # headroom and keeps KV cache small on an 8 GB card.
 PRUNE_CONTEXT_TOKENS = 8192
+
+
+# ---------------------------------------------------------------------------
+# Dense retrieval and fusion (0.6.0; dense-retrieval plan, approved 2026-11-18)
+# ---------------------------------------------------------------------------
+# The sentence-embedding model and the text each vocabulary record is encoded
+# as ("label": label plus variants). Proven against TF-IDF on 281 items:
+# dense top-30s share about 3 headings with TF-IDF's and add on-topic
+# headings TF-IDF never retrieves; "label" beat "context" (311 vs 283
+# suggested headings found).
+DENSE_MODEL = "all-MiniLM-L6-v2"
+DENSE_TEXT_MODE = "label"
+# Dense candidates entering the pool beside the TF-IDF RETRIEVAL_POOL_N.
+DENSE_POOL_N = 50
+# Reciprocal rank fusion: score = sum over sources of 1 / (RRF_K + rank).
+# Ranks only, so TF-IDF scores and cosines never need calibrating; 60 is the
+# constant from the method's original paper (Cormack, Clarke and Buettcher,
+# SIGIR 2009) and the common default.
+RRF_K = 60
+

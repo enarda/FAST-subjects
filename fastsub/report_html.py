@@ -200,13 +200,14 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
             "lex": c.get("lexical_score"), "use": c.get("usage_wc"), "fin": c.get("final_score"),
             "br": [b.get("label") for b in c.get("broader", []) if isinstance(b, dict) and b.get("label")],
             "id": c.get("fast_id", ""),
+            "src": c.get("sources") or {},
         } for c in cands[iid]]
         known = {r["l"] for r in rows}
         for r in res.values():   # a kept label missing from the list is shown, not dropped
             for lab in r["inc"]:
                 if lab not in known:
                     rows.append({"l": lab, "u": "", "f": "", "lex": None, "use": None,
-                                 "fin": None, "br": [], "id": "", "x": 1})
+                                 "fin": None, "br": [], "id": "", "src": {}, "x": 1})
                     known.add(lab)
 
         h = harvested.get(iid, {})
@@ -431,10 +432,12 @@ function candRow(c, it){
   const lab = /^https?:\/\//i.test(c.u||'') ? `<a href="${esc(c.u)}" target="_blank" rel="noopener">${esc(c.l)}</a>` : esc(c.l);
   const w = c.fin==null ? 0 : Math.min(100, c.fin / (it._max||1) * 100);
   const why = k.map(m => `<div class="why">${pill(m.key)} ${esc(it.res[m.key].why[c.l] || '')}</div>`).join('');
+  const s = c.src || {}, cue = s.dense ? (s.tfidf ? 'words + meaning' : 'meaning match') : '';
+  const ranks = [s.tfidf ? `word search #${s.tfidf}` : '', s.dense ? `meaning search #${s.dense}` : ''].filter(Boolean).join(' · ');
   return `<li class="cand ${cls}"><div><span class="lbl">${lab}</span>${multi && k.length ? `<span class="kept">${k.map(m=>pill(m.key)).join('')}</span>` : ''}
-    ${c.x ? '<span class="qs warn">not in candidate list</span>' : ''}
+    ${cue ? `<span class="qs" title="${esc(ranks)}">${cue}</span>` : ''}${c.x ? '<span class="qs warn">not in candidate list</span>' : ''}
     ${c.br.length && k.length ? `<div class="br">Broader: ${esc(c.br.join('; '))}</div>` : ''}${why}</div>
-    <div class="score" title="lexical ${fmt(c.lex)} · WC usage ${fmt(c.use)} · final ${fmt(c.fin)}"><b>${fmt(c.fin)}</b><div class="bar"><i style="width:${w}%"></i></div></div></li>`;
+    <div class="score" title="lexical ${fmt(c.lex)} · WC usage ${fmt(c.use)} · final ${fmt(c.fin)}${ranks ? ' · ' + esc(ranks) : ''}"><b>${fmt(c.fin)}</b><div class="bar"><i style="width:${w}%"></i></div></div></li>`;
 }
 function renderMain(){
   const it = ITEMS.find(i => i.id === S.sel);

@@ -10,7 +10,7 @@ A research prototype that suggests FAST Topical subject headings for items in DR
 
 For each item, four steps run in order:
 
-1. **Match.** The item's title, keywords and abstract are compared with every current FAST Topical heading (440,612 of them, including alternate forms such as "Also known as" terms). The 100 closest matches move on. This step is fast, about a quarter of a second per item.
+1. **Match.** The item's title, keywords and abstract are compared with every current FAST Topical heading (440,612 of them, including alternate forms such as "Also known as" terms), in two ways. *Word search* finds headings that share words with the item; its 100 closest matches move on. *Meaning search*, when installed, uses a small language model that places texts with similar meanings near each other, so it also finds headings worded differently from the item (for a paper on baseball strikes, `Collective bargaining--Baseball`); its 50 closest move on. The two lists are merged, and a heading both searches found ranks higher. Each item takes well under a second.
 2. **Rank.** Headings that catalogers use often, according to WorldCat usage counts, receive a modest boost. The top 30 remain.
 3. **Filter.** A small AI language model, running on your own computer, reads the item and the 30 candidates and keeps only the headings that describe its subject matter. It writes one sentence for each heading it keeps. Step 1 casts a wide net, and it catches look-alike words that mean something else: in the pilot collection, a survey of the "College Creek" area pulled in the "Creek Indians" headings. Step 3 exists to remove those.
 4. **Review** *(planned).* The surviving headings go into a spreadsheet, one row per suggestion, with an empty `decision` column for the cataloger. Returned decisions will accumulate into a record of what catalogers accept.
@@ -72,11 +72,16 @@ Everything runs from three short commands typed into a terminal (Terminal on a M
    pip install .
    ```
    The full stop at the end is part of the command: it means "this folder".
+
+   To add meaning search (recommended), install it with this instead. It is a larger download:
+   ```
+   pip install ".[dense]"
+   ```
 4. **Set up the FAST vocabulary.**
    ```
    fastsub setup
    ```
-   It asks permission to download the FAST Topical file from OCLC, converts it, and builds the search index. This takes a few minutes and is needed once.
+   It asks permission to download the FAST Topical file from OCLC, converts it, and builds the search index. This takes a few minutes and is needed once. With meaning search installed, it then offers to build the meaning-search index: about a minute with a graphics card, around ten without. Installed meaning search later? Run `fastsub setup` again and it builds just that part.
 
 ### Upgrading from an earlier copy
 
@@ -95,7 +100,7 @@ Replace the files in this folder, then run `pip install .` again and check `fast
 
    Each model starts, judges every item, and shuts down before the next one starts, with a running count on screen. **The first run downloads each model** (13 GB for all three), which can take a while on a slow connection. Later runs start in seconds.
 6. **Read the results.** The results folder holds three files:
-   - `review.html`: the one to start with. It opens in any web browser (the tool offers to open it when the run ends) and needs no internet connection. The left column lists the items, with filters for **Models differ**, **Problems** (a model gave no usable answer) and **Nothing fit**. Selecting an item shows its abstract and existing keywords, then every candidate heading with the models that kept it, the broader terms, and each model's one-sentence reason. "Show unselected" lists the candidates nobody kept. Each item has a **MARC 650** box that turns the headings you choose (any model, all models, or one model) into `650 _7 $a … $2 fast $0 (OCoLC)fst…` lines ready to paste. The Summary tab repeats `summary.md`. `j` and `k` move between items. The page shows the models' suggestions and records nothing you decide.
+   - `review.html`: the one to start with. It opens in any web browser (the tool offers to open it when the run ends) and needs no internet connection. The left column lists the items, with filters for **Models differ**, **Problems** (a model gave no usable answer) and **Nothing fit**. Selecting an item shows its abstract and existing keywords, then every candidate heading with the models that kept it, the broader terms, and each model's one-sentence reason. A heading tagged *meaning match* came from meaning search alone; *words + meaning* means both searches found it. "Show unselected" lists the candidates nobody kept. Each item has a **MARC 650** box that turns the headings you choose (any model, all models, or one model) into `650 _7 $a … $2 fast $0 (OCoLC)fst…` lines ready to paste. The Summary tab repeats `summary.md`. `j` and `k` move between items. The page shows the models' suggestions and records nothing you decide.
    - `summary.md`: a table per model (how often it gave a usable answer, how many headings it kept, how fast it was) and how often the models agreed, with a key to the columns. It opens in any text editor.
    - `disagreements.csv`: one row per item where the models chose differently, with the item title, a link to it in DRUM, and each model's choices side by side. It opens in Excel or Google Sheets.
 

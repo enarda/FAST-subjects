@@ -337,3 +337,42 @@ def test_prompts_guide_a_user_with_no_flags(home, drum, fake_server, monkeypatch
     assert asked[0].startswith("Paste the DRUM collection link")
     run_dir = next((home / "runs").iterdir())
     assert list(json.loads((run_dir / "RUN.json").read_text())["models"]) == ["qwen3.5-4b"]
+
+
+def test_meaning_search_setup_compare_and_baseline(home, drum, fake_server, monkeypatch, capsys):
+    """0.6.0 through the CLI: setup builds the meaning-search embeddings,
+    compare fuses them and records it, --no-dense gives the baseline."""
+    from fastsub import dense
+    from tests.test_fusion import fake_encoder
+
+    # without the optional install: compare runs word search only and says why
+    assert cli.main(["compare", "--home", str(home), "--collection", COLL, "--models", "qwen3.5-4b", "--yes"]) == 0
+    run = json.loads((sorted((home / "runs").iterdir())[-1] / "RUN.json").read_text())
+    assert run["retrieval"]["dense"]["enabled"] is False and "optional install" in run["retrieval"]["dense"]["reason"]
+    assert "fusion" not in run["retrieval"]
+
+    monkeypatch.setattr(dense, "deps_available", lambda: True)
+    monkeypatch.setattr(dense, "sbert_encoder", lambda *a, **k: fake_encoder)
+    capsys.readouterr()
+    assert cli.main(["setup", "--home", str(home), "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "Build it now?" not in out or "Meaning search is ready." in out
+    assert (home / "vocabulary" / "dense" / "all-MiniLM-L6-v2-label" / "DENSE.json").exists()
+    assert cli.main(["setup", "--home", str(home), "--yes"]) == 0
+    assert capsys.readouterr().out.count("Meaning search is ready.") == 1
+
+    assert cli.main(["compare", "--home", str(home), "--collection", COLL, "--models", "qwen3.5-4b", "--yes"]) == 0
+    run_dir = sorted((home / "runs").iterdir())[-1]
+    run = json.loads((run_dir / "RUN.json").read_text())
+    assert run["retrieval"]["dense"]["enabled"] is True
+    assert run["retrieval"]["dense"]["model"] == "all-MiniLM-L6-v2"
+    assert run["retrieval"]["fusion"] == "reciprocal rank fusion, k=60"
+    cands = [json.loads(l) for l in (run_dir / "qwen3.5-4b" / "candidate_sets.jsonl").read_text().splitlines()]
+    srcs = [c["sources"] for s in cands for c in s["candidates"]]
+    assert any("dense" in s for s in srcs) and all(s for s in srcs)
+    assert '"src"' in (run_dir / "review.html").read_text(encoding="utf-8")
+
+    assert cli.main(["compare", "--home", str(home), "--collection", COLL, "--models", "qwen3.5-4b", "--yes",
+                     "--no-dense"]) == 0
+    run = json.loads((sorted((home / "runs").iterdir())[-1] / "RUN.json").read_text())
+    assert run["retrieval"]["dense"] == {"enabled": False, "reason": "turned off with --no-dense"}
