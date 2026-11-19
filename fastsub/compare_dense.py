@@ -30,7 +30,8 @@ under <home>/vocabulary/dense/<model>-<mode>/ (float16, with DENSE.json
 recording model, mode, record count and the index's FAST source checksum).
 A cache that no longer matches the index is rebuilt.
 
-Usage (needs the optional extra: pip install -e ".[dense]"):
+Usage (needs the optional extra: pip install -e ".[dense]"). RUN_DIR is a
+full path or just the run folder's name inside <home>/runs:
   python -m fastsub.compare_dense RUN_DIR [RUN_DIR ...] [--text both]
       [--model all-MiniLM-L6-v2] [--device cuda|cpu] [--dense-n 30]
       [--home PATH] [--out DIR] [--rebuild] [--sample 8]
@@ -356,9 +357,18 @@ def run(run_dirs: list[Path], ws: Workspace, encoder: Encoder, model_name: str, 
     return out
 
 
+def resolve_run_dir(rd: Path, ws: Workspace) -> Path:
+    """A run folder given as a path, or as a bare name inside <home>/runs."""
+    for cand in (rd, ws.runs_dir / rd):
+        if (cand / "RUN.json").exists():
+            return cand
+    raise FileNotFoundError(f"no run folder with a RUN.json at {rd} or {ws.runs_dir / rd}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m fastsub.compare_dense", description=__doc__.split("\n\n")[0])
-    ap.add_argument("run_dirs", nargs="+", type=Path, help="run folders from `fastsub compare`")
+    ap.add_argument("run_dirs", nargs="+", type=Path,
+                    help="run folders from `fastsub compare`: a full path, or a folder name inside <home>/runs")
     ap.add_argument("--home", help="workspace folder (default: $FASTSUB_HOME or ~/FAST Subject Assistant)")
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--text", choices=("label", "context", "both"), default="both")
@@ -370,15 +380,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sample", type=int, default=8, help="items shown in full in summary.md")
     ap.add_argument("--seed", type=int, default=20261118)
     args = ap.parse_args(argv)
-    for rd in args.run_dirs:
-        if not (rd / "RUN.json").exists():
-            ap.error(f"{rd} has no RUN.json")
     ws = Workspace.open(args.home)
+    try:
+        run_dirs = [resolve_run_dir(rd, ws) for rd in args.run_dirs]
+    except FileNotFoundError as exc:
+        ap.error(str(exc))
     device = args.device or default_device()
     print(f"Model {args.model} on {device}")
     enc = sbert_encoder(args.model, device, args.batch)
     modes = list(MODES) if args.text == "both" else [args.text]
-    run(args.run_dirs, ws, enc, args.model, modes, args.dense_n, args.out, args.rebuild, args.sample, args.seed)
+    run(run_dirs, ws, enc, args.model, modes, args.dense_n, args.out, args.rebuild, args.sample, args.seed)
     return 0
 
 

@@ -35,8 +35,9 @@ fastsub/
   prune_compare.py  Phase 5: report (summary.md, disagreements.csv); calls report_html at the end of write_report
   report_html.py    review.html: self-contained per-item page (payload builder + HTML template); python -m fastsub.report_html <run>
   compare_dense.py  read-only proof: dense (sentence-embedding) retrieval vs TF-IDF on existing runs; optional extra [dense]
+  audit_pool.py     read-only check: displaced main headings, and crowding under the mode-C Geographic veto (with a mask comparison)
   __main__.py       python -m fastsub == fastsub
-tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense (+ fake_llama_server.py)
+tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense, test_audit_pool (+ fake_llama_server.py)
 docs/               this file; phase5-local-model-comparison.md (decisions, open forks, GGUF sizes)
 data/               fast_topical_stats.json (Phase 1 stats), phase4_preview.csv (Phase 4 sample output)
 ```
@@ -111,7 +112,17 @@ Dense-retrieval comparison, a read-only proof outside the pipeline. Plan and dec
 - **Cache.** `<home>/vocabulary/dense/<model>-<mode>/embeddings.npy` (float16) and `DENSE.json` (model, mode, record count, the index's FAST source SHA-256). A mismatch triggers a rebuild. Ranking always uses the float16 values, so a build run and a cached rerun are identical (an earlier draft ranked with float32 on the build run and differed from its rerun by one row; caught by diffing the two).
 - **Optional dependency.** `pip install -e ".[dense]"` adds `sentence-transformers` (and torch). The pipeline does not import the module.
 - **Proven on:** a workspace whose vocabulary is the 6,846 unique FAST records in the 2026-10-21 runs' candidate sets, with the 281 items rebuilt from the review payloads; real model on CPU, 8.3 s (label) and 13.2 s (context) to encode, whole run 38 s. Its numbers are not findings: a vocabulary made of TF-IDF candidates biases every comparison. The real run needs the full index.
-- Tests: `test_compare_dense.py` (7, stand-in encoder, no download). 156 passed, 6 skipped.
+- Run folders are accepted by name (resolved in `<home>/runs`) or by path (`resolve_run_dir`).
+- Tests: `test_compare_dense.py` (8, stand-in encoder, no download).
+- Real run (2026-11-18, the user's machine, full index, 281 items): GPU encode 40.6 s (label) and 43.8 s (context), 0.074 s per item. Results and reading: `claude/dense-retrieval-todo.md`.
+
+**`fastsub/audit_pool.py`** (`python -m fastsub.audit_pool RUN_DIR ... --geo-file FASTGeographic.marcxml[.zip]`), read-only. Two checks on the real pool, one pass:
+- *Displaced main headings:* a plain heading in the 100-row pool, missing from the top 30, while subdivisions of its base label are in it; classified `cap` (removed by `cap_per_base_label`) or `score` (ranked below 30 before the cap). Tests the hypothesis that `compose_text`'s `base_label` ×2 for subdivided records, against variant dilution of the plain heading, lets `X--Y` outscore `X`.
+- *Crowding:* the mode-C Geographic veto (ruling of 2026-11-18) applied to the reranked pool before the cap, as the facet plan places it; counts surviving slots, then re-queries with the mentions blanked and compares (open item B of the facet plan).
+- The matcher reproduces the 2026-11-18 mode-C audit exactly (378 vetoed rows, row for row) reading the OCLC zip directly. Proven end to end on the small candidate-record workspace (20 s, 17 s of it reading the Geographic file). Its matcher is the one the pipeline will take when the facet registry is built.
+- Writes `<home>/pool-audit/<stamp>/`: `summary.md`, `displaced.csv`, `crowding.csv`, `AUDIT.json`. No new dependencies.
+- Tests: `test_audit_pool.py` (5). Suite: 162 passed, 6 skipped.
+- Delivery note: PR #4 was merged with its first commit only; the run-name fix and `audit_pool` were pushed to its branch afterward and reached `main` through PR #5. Rule: before pushing to an existing PR's branch, check the PR is still open (`GET /pulls/N`, `state`); if it is merged or closed, open a new PR.
 
 ## Changes in 0.5.0 (2026-11-18)
 

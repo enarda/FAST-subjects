@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -142,3 +143,14 @@ def test_missing_items_exits_with_reason(tiny, tmp_path):
     with pytest.raises(SystemExit) as exc:
         cd.run([run], ws, fake_encoder, "fake-model", ["label"], dense_n=3, out=tmp_path / "c", say=lambda m: None)
     assert "No item records" in str(exc.value)
+
+
+def test_resolve_run_dir_by_path_or_name(tiny, tmp_path):
+    ws, run = tiny
+    assert cd.resolve_run_dir(run, ws) == run
+    named = ws.runs_dir / "2026-10-21 1633 Test"
+    named.mkdir(parents=True)
+    (named / "RUN.json").write_text("{}", encoding="utf-8")
+    assert cd.resolve_run_dir(Path("2026-10-21 1633 Test"), ws) == named
+    with pytest.raises(FileNotFoundError, match="no run folder"):
+        cd.resolve_run_dir(Path("<home>/runs/nothing"), ws)
