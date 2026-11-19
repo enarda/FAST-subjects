@@ -21,7 +21,7 @@ from fastsub.indexing import (
     compose_text,
     unretrievable_terms,
 )
-from fastsub.retrieve import cap_per_base_label, retrieve_for_item
+from fastsub.retrieve import cap_per_base_label, lift_plain_headings, retrieve_for_item
 
 
 def rec(fid, label, base=None, subs=None, usage=0, variants=None):
@@ -156,6 +156,33 @@ def test_cap_returns_fewer_when_pool_cannot_backfill():
 def test_cap_falls_back_to_label_when_base_label_missing():
     rows = [({"label": "A"}, 1.0, 1.0), ({"label": "A"}, 0.9, 0.9), ({"label": "B"}, 0.8, 0.8)]
     assert [r[0]["label"] for r in cap_per_base_label(rows, 1, 30)] == ["A", "B"]
+
+
+def _sub(label, base, final):
+    return ({"label": label, "base_label": base, "subdivisions": [label.split("--", 1)[1]]}, final, final)
+
+
+def test_plain_heading_rides_with_its_best_subdivision():
+    rows = [_sub("Dung beetles--Ecology", "Dung beetles", 0.9), _sub("Dung beetles--Behavior", "Dung beetles", 0.8),
+            _row("Decomposition", "Decomposition", 0.7), _sub("Dung beetles--Food", "Dung beetles", 0.6),
+            _row("Dung beetles", "Dung beetles", 0.5)]
+    out = [r[0]["label"] for r in cap_per_base_label(rows, max_per_base=3, top_n=30)]
+    assert out == ["Dung beetles", "Dung beetles--Ecology", "Dung beetles--Behavior", "Decomposition"]
+
+
+def test_plain_heading_lifted_from_below_the_cut():
+    rows = [_sub("X--a", "X", 0.9)] + [_row(f"F{i}", f"F{i}", 0.8 - i * 0.01) for i in range(10)] + [_row("X", "X", 0.1)]
+    out = [r[0]["label"] for r in cap_per_base_label(rows, max_per_base=3, top_n=5)]
+    assert out == ["X", "X--a", "F0", "F1", "F2"]
+
+
+def test_lift_leaves_order_alone_when_plain_is_first_or_absent():
+    first = [_row("X", "X", 0.9), _sub("X--a", "X", 0.8), _row("Y", "Y", 0.7)]
+    assert lift_plain_headings(first) == first
+    absent = [_sub("X--a", "X", 0.9), _row("Y", "Y", 0.8)]
+    assert lift_plain_headings(absent) == absent
+    rows = [_sub("X--a", "X", 0.9), _row("X", "X", 0.1)]
+    assert cap_per_base_label(rows, max_per_base=0, top_n=5) == rows   # cap off: plain truncation, no lift
 
 
 def test_retrieve_for_item_enforces_cap_end_to_end_with_backfill():

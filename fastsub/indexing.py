@@ -20,7 +20,8 @@ v0.4.0: stop_words (see _STOP_WORDS) rides the same property. sklearn removes
 stop words inside the one analyzer that fit_transform() and transform() both
 call, and the fitted vectorizer is what gets pickled, so index and query
 cannot disagree about the list. Any index built before v0.4.0 has no stop
-words and must be rebuilt; load_index() will still load it without complaint.
+words and must be rebuilt. From 0.5.2 load_index() refuses an index whose
+saved vectorizer differs from _TFIDF_PARAMS (StaleIndexError).
 """
 
 from __future__ import annotations
@@ -76,7 +77,13 @@ _TFIDF_PARAMS = dict(
     max_df=0.8,
     min_df=1,
     strip_accents="unicode",
-    token_pattern=r"(?u)\b\w[\w'-]*\b",
+    # Words may hold single hyphens and apostrophes (self-esteem, women's);
+    # a double hyphen separates. Until 0.5.2 the pattern was \b\w[\w'-]*\b,
+    # which read FAST's subdivision separator as part of a word: the label
+    # `Dung beetles--Ecology` indexed as `dung` + `beetles--ecology`, so the
+    # word before each `--` and every subdivision never matched an item's
+    # words. Changing this pattern requires a rebuild (load_index checks).
+    token_pattern=r"(?u)\b\w[\w']*(?:-\w[\w']*)*\b",
     stop_words=sorted(_STOP_WORDS),
 )
 
@@ -236,16 +243,36 @@ def save_index(
         print(f"  Total size: {total_size / 1024:.1f} KB")
 
 
+class StaleIndexError(RuntimeError):
+    """The saved index was built with different vectorizer parameters."""
+
+
+def stale_params(vectorizer: TfidfVectorizer) -> list[str]:
+    """Names of _TFIDF_PARAMS the saved vectorizer does not carry."""
+    have = vectorizer.get_params()
+    return [k for k, v in _TFIDF_PARAMS.items() if have.get(k) != v]
+
+
 def load_index(index_dir: str) -> tuple[TfidfVectorizer, sparse.spmatrix, dict]:
     """Load the FAST TF-IDF index. Returns (vectorizer, tfidf_matrix,
     metadata_dict); metadata_dict["terms"] is the slim term list.
-    Lifted unchanged in behavior from lcgft.indexing.load_tfidf_index.
+    Lifted from lcgft.indexing.load_tfidf_index.
+
+    Raises StaleIndexError when the saved vectorizer's parameters differ from
+    _TFIDF_PARAMS: a stale index otherwise loads and searches without
+    complaint, with the old tokenization (P8).
 
     vectorizer.pkl is a pickle: load only indexes this project built."""
     d = Path(index_dir)
 
     with open(d / "vectorizer.pkl", "rb") as f:
         vectorizer = pickle.load(f)
+
+    stale = stale_params(vectorizer)
+    if stale:
+        raise StaleIndexError(
+            f"The search index in {d} was built with older settings ({', '.join(stale)}). "
+            "Rebuild it: fastsub setup --rebuild --fast-file <path to FASTTopical.marcxml.zip>")
 
     tfidf_matrix = sparse.load_npz(str(d / "tfidf_matrix.npz"))
 

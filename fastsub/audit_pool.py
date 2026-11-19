@@ -27,9 +27,13 @@ match first, every token capitalized (connectors excepted). A one-token
 mention counts only if it is not sentence-initial or in a title, unless the
 same token is claimed mid-sentence elsewhere in the item; and only through
 a record whose preferred name is top-level or whose path has an ancestor
-that also occurs in the item. A candidate is vetoed when it shares at least
-one token with the item and every occurrence of every shared token lies
-inside a mention. When the matcher moves into the pipeline, it moves from
+that also occurs in the item. A candidate is vetoed when its label and
+variants share at least one token with the item and every occurrence of
+every shared token lies inside a mention. (Variants count from 0.5.2: the
+first real run showed `Cooking, American--Western style` and similar
+headings surviving the veto in unrelated "United States" items; none of
+their label words occur in those items, so they matched through variants,
+by inference.) When the matcher moves into the pipeline, it moves from
 here.
 
 Usage:
@@ -63,7 +67,7 @@ from .compare_dense import resolve_run_dir
 from .constants import CANDIDATE_TOP_N, MAX_PER_BASE_LABEL, __version__
 from .drum import load_drum_item
 from .harvest import ITEM_PAGE, item_paths
-from .indexing import _STOP_WORDS, _TFIDF_PARAMS, load_index
+from .indexing import _STOP_WORDS, _TFIDF_PARAMS, StaleIndexError, load_index
 from .retrieve import RETRIEVAL_POOL_N, cap_per_base_label, compose_query, rerank_by_usage, search_tfidf
 from .workspace import Workspace
 
@@ -200,8 +204,11 @@ def find_mentions(fields: dict[str, str], geo: dict) -> tuple[list[dict], list[d
     return scan(confirmed), stream
 
 
-def vetoed(label: str, mentions: list[dict], stream: list[dict]) -> bool:
-    lab = {fold(t) for t, _, _ in toks(label)} - _STOP_WORDS
+def vetoed(term: dict | str, mentions: list[dict], stream: list[dict]) -> bool:
+    """term: a vocabulary record (label and variants count, since TF-IDF
+    matched on both) or a bare label."""
+    texts = [term] if isinstance(term, str) else [term["label"], *(term.get("variants") or [])]
+    lab = {fold(t) for x in texts for t, _, _ in toks(x)} - _STOP_WORDS
     occ = defaultdict(list)
     for s in stream:
         if s["fold"] not in _STOP_WORDS:
@@ -265,18 +272,18 @@ def audit_item(item: dict, vectorizer, matrix, terms, geo: dict) -> dict:
     pool = _pool(item, vectorizer, matrix, terms)
     top = cap_per_base_label(pool, MAX_PER_BASE_LABEL, CANDIDATE_TOP_N)
     mentions, stream = find_mentions(item_fields(item), geo)
-    keep = [r for r in pool if not vetoed(r[0]["label"], mentions, stream)]
+    keep = [r for r in pool if not vetoed(r[0], mentions, stream)]
     top_veto = cap_per_base_label(keep, MAX_PER_BASE_LABEL, CANDIDATE_TOP_N)
     rec = {"item_id": item["uuid"], "title": item.get("title") or "", "query_source": item["query_source"],
            "displaced": displaced(pool, top), "mentions": sorted({m["surface"] for m in mentions}),
            "pool": len(pool), "top": len(top),
            "vetoed_in_pool": len(pool) - len(keep),
-           "vetoed_in_top": sum(1 for r in top if vetoed(r[0]["label"], mentions, stream)),
+           "vetoed_in_top": sum(1 for r in top if vetoed(r[0], mentions, stream)),
            "top_after_veto": len(top_veto), "mask": None}
     if mentions:
         mitem = masked_item(item, mentions, stream)
         mpool = _pool(mitem, vectorizer, matrix, terms)
-        mkeep = [r for r in mpool if not vetoed(r[0]["label"], mentions, stream)]
+        mkeep = [r for r in mpool if not vetoed(r[0], mentions, stream)]
         top_mask = cap_per_base_label(mkeep, MAX_PER_BASE_LABEL, CANDIDATE_TOP_N)
         veto_labels = [r[0]["label"] for r in top_veto]
         mask_labels = [r[0]["label"] for r in top_mask]
@@ -353,7 +360,10 @@ def run(run_dirs: list[Path], ws: Workspace, geo_file: Path, out: Path | None = 
         sys.exit(f"No search index in {ws.index_dir}. Run `fastsub setup` first.")
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     say("Loading the search index...")
-    vectorizer, matrix, meta = load_index(str(ws.index_dir))
+    try:
+        vectorizer, matrix, meta = load_index(str(ws.index_dir))
+    except StaleIndexError as exc:
+        sys.exit(str(exc))
     terms = meta["terms"]
     say(f"Reading Geographic names from {geo_file.name}...")
     t0 = time.time()

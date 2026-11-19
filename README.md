@@ -114,6 +114,7 @@ Running the same collection again reuses the item records already downloaded; th
 | A model "stopped before it was ready" and the message mentions memory | That model doesn't fit on the graphics card. The tool skips it and continues with the others, then prints a command that runs it again with part of the work moved to the main processor (slower, but it fits) |
 | "Couldn't reach DRUM" | Check the internet connection. DRUM's public interface must be reachable from this computer |
 | The download from OCLC fails | Setup gives the OCLC page to download the file from in a browser, then asks where you saved it |
+| "The search index … was built with older settings" | The tool changed how it reads headings, and the saved index must be rebuilt once: `fastsub setup --rebuild --fast-file "<folder>\FASTTopical.marcxml.zip"`, using the file setup downloaded (it is in the **vocabulary** folder unless you supplied one) |
 
 ### Where the files go
 

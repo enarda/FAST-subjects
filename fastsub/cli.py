@@ -25,6 +25,7 @@ from pathlib import Path
 import requests
 
 from .constants import __version__
+from .indexing import StaleIndexError
 from .providers import PROFILES, ProfileProvider, parse_overrides
 from .workspace import Workspace
 
@@ -471,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return args.func(args)
-    except Abort as exc:
+    except (Abort, StaleIndexError) as exc:
         print(exc, file=sys.stderr)
         return 1
     except KeyboardInterrupt:

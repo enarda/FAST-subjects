@@ -81,6 +81,11 @@ def test_veto_and_mask(geo_file):
     assert ap.vetoed("Maryland Day", ms, st)
     assert not ap.vetoed("Excavations (Archaeology)--Maryland--Annapolis", ms, st)
     assert not ap.vetoed("Bees", ms, st)          # nothing shared: no veto
+    # variants count: a heading matched only through a variant is still judged
+    assert not ap.vetoed({"label": "Cooking, American--Western style"}, ms, st)
+    # only the variant's `maryland` is shared, and it lies inside a mention
+    assert ap.vetoed({"label": "Cooking, American--Western style", "variants": ["Cooking--Maryland"]}, ms, st)
+    assert ap.vetoed({"label": "Lacrosse", "variants": ["Maryland lacrosse"]}, ms, st)
     m = ap.masked_item(item, ms, st)
     assert "Maryland" not in m["abstract"] and "Annapolis" not in m["abstract"]
     assert len(m["abstract"]) == len(item["abstract"]) and m["subjects"] == ["archaeology"]
