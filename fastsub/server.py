@@ -148,15 +148,14 @@ class ModelServer:
 
 
 class ModelPool:
-    """Keeps one model server running between requests (v0.7.0, for the
-    single-item page). Asking for the model already running returns its
-    endpoint at once; asking for another stops the running one first, since
-    an 8 GB card holds one. close() stops whatever is running."""
+    """Keeps one model server running between uses (v0.7.0). Asking for the
+    model already running returns its endpoint at once; asking for another
+    stops the running one first, since an 8 GB card holds one. The server's
+    output goes to the log path given when it starts. close() stops whatever
+    is running."""
 
-    def __init__(self, binary: str, log_dir: Path, gpu_layers: int = 99,
-                 timeout: float = STARTUP_TIMEOUT_S):
+    def __init__(self, binary: str, gpu_layers: int = 99, timeout: float = STARTUP_TIMEOUT_S):
         self.binary = binary
-        self.log_dir = Path(log_dir)
         self.gpu_layers = gpu_layers
         self.timeout = timeout
         self._key: str | None = None
@@ -169,14 +168,17 @@ class ModelPool:
             return self._key
         return None
 
-    def log_path(self, profile: ModelProfile) -> Path:
-        return self.log_dir / f"{profile.name}.server.log"
+    @property
+    def log_path(self) -> Path | None:
+        """Log of the running server (written from where it was started)."""
+        return self._srv.log_path if self._srv else None
 
-    def endpoint(self, profile: ModelProfile, tick: Callable[[float], None] | None = None) -> str:
+    def endpoint(self, profile: ModelProfile, log_path: Path,
+                 tick: Callable[[float], None] | None = None) -> str:
         if self.warm == profile.name:
             return self._srv.endpoint
         self.close()
-        srv = ModelServer(profile, self.binary, self.log_path(profile), gpu_layers=self.gpu_layers,
+        srv = ModelServer(profile, self.binary, Path(log_path), gpu_layers=self.gpu_layers,
                           timeout=self.timeout, tick=tick)
         srv.__enter__()          # stops itself and raises ServerError if it never gets ready
         self._key, self._srv = profile.name, srv

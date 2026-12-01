@@ -4,9 +4,11 @@ A small web page served on this computer only (127.0.0.1), using nothing
 outside the standard library. A cataloger fills in a title, an abstract or
 description, and the author's keywords (any one is enough), or fills them
 from a DRUM item link, and gets suggested headings with reasons and MARC
-lines. Each submission runs through single.run_item, the same engine as
+lines. Each submission runs through engine.run_item, the same engine as
 `fastsub compare`, and is kept as a run folder, so recent items can be
-reopened and every suggestion traces to its inputs.
+reopened and every suggestion traces to its inputs. The Whole collection
+tab runs engine.run_collection (what `fastsub compare` runs) from a pasted
+collection link and opens the run's review page.
 
 Pages
     GET  /                     the form (?from=<run> refills it from an earlier item)
@@ -14,11 +16,13 @@ Pages
     POST /suggest              queue the item; redirect to /job/<id>
     GET  /job/<id>             progress (refreshes itself), then redirect to the result
     GET  /item/<run>           suggestions for one item
-    GET  /collection           earlier collection runs, with their review pages
+    GET  /collection           collection link form, and earlier collection runs
+    POST /collection/find      collection link -> name, cached items, model choice
+    POST /collection/run       queue the collection; redirect to /job/<id>
     GET  /runs/<run>/review.html
 
-One worker thread runs submissions in order and is the only code that
-starts or stops a model (server.ModelPool keeps the last one running).
+One worker thread runs submissions and collection runs in order and is the
+only code that starts or stops a model (server.ModelPool keeps the last one running).
 Requests must name this server as their host, and form posts must come
 from its own pages.
 """
@@ -36,13 +40,14 @@ import webbrowser
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES, __version__
 from .drum import ENTERED_TEXT, item_from_form, item_from_json
 from .providers import PROFILES
-from .single import ITEM_PAGE, SearchIndex, collection_runs, new_item_id, run_item, single_runs
+from .engine import (ITEM_PAGE, SearchIndex, collection_runs, new_item_id, run_collection, run_item,
+                     single_runs)
 from .workspace import Workspace
 
 TAG = {"topical": "650", "geographic": "651", "personal": "600", "corporate": "610",
@@ -65,13 +70,15 @@ esc = html.escape
 
 @dataclass
 class Job:
+    """One queued run. fn(say) does the work and returns the page to show when
+    it is done."""
     id: str
-    item: dict
-    models: list[str]
-    source: dict
+    heading: str                   # "Finding headings" / "Running the collection"
+    title: str
+    fn: Callable[[Callable[[str], None]], str]
     state: str = "queued"          # queued | running | done | failed
-    message: str = "Waiting for the previous item to finish"
-    run: str | None = None
+    message: str = "Waiting for the previous run to finish"
+    done_url: str | None = None
     error: str | None = None
 
 
@@ -83,6 +90,7 @@ class App:
     quick_model: str = field(default_factory=lambda: next(iter(PROFILES)))
     jobs: dict[str, Job] = field(default_factory=dict)
     drum_items: dict[str, dict] = field(default_factory=dict)   # uuid -> item as fetched
+    collections: dict[str, dict] = field(default_factory=dict)  # id -> collection as resolved
     _queue: "queue.Queue[Job | None]" = field(default_factory=queue.Queue)
     _thread: threading.Thread | None = None
 
@@ -96,11 +104,42 @@ class App:
             self._thread.join(timeout=5)
         self.pool.close()
 
-    def submit(self, item: dict, models: list[str], source: dict) -> Job:
-        job = Job(uuidlib.uuid4().hex[:12], item, models, source)
+    def _queue_job(self, heading: str, title: str, fn) -> Job:
+        job = Job(uuidlib.uuid4().hex[:12], heading, title, fn)
         self.jobs[job.id] = job
         self._queue.put(job)
         return job
+
+    def submit(self, item: dict, models: list[str], source: dict) -> Job:
+        def fn(say) -> str:
+            run_dir = run_item(self.ws, self.index, item, models, self.pool, source=source, progress=say)
+            return f"/item/{quote(run_dir.name)}"
+        return self._queue_job("Finding headings", item.get("title") or "(no title)", fn)
+
+    def submit_collection(self, coll: dict, models: list[str], refresh: bool) -> Job:
+        def fn(say) -> str:
+            import requests
+            from .harvest import cached_harvest, harvest_collection
+            dest = self.ws.collection_dir(coll["id"])
+            if refresh or not cached_harvest(dest):
+                say("Downloading item records from DRUM")
+                try:
+                    n = harvest_collection(coll, dest, progress=lambda d, t: say(
+                        f"Downloading item records from DRUM: {d} of {t}"))
+                except requests.RequestException as exc:
+                    raise RuntimeError(f"Couldn't download the items from DRUM ({exc}).") from None
+                if n == 0:
+                    raise RuntimeError("DRUM returned no items for that collection.")
+            res = run_collection(self.ws, self.index, coll, dest, models, self.pool, progress=say,
+                                 item_progress=lambda step, d, t: say(f"{step}: judging items, {d} of {t}"),
+                                 on_fail=lambda key, exc, more: True)
+            if res.summary is None:
+                raise RuntimeError(f"No model finished, so there is nothing to report. Run folder: {res.run_dir}")
+            if not res.review:
+                from .report_html import write_html
+                write_html(res.run_dir, coll.get("name") or "")
+            return f"/runs/{quote(res.run_dir.name)}/review.html"
+        return self._queue_job("Running the collection", coll.get("name") or coll["id"], fn)
 
     def _work(self) -> None:
         while True:
@@ -112,9 +151,8 @@ class App:
             def progress(msg: str, job=job) -> None:
                 job.message = msg
             try:
-                run_dir = run_item(self.ws, self.index, job.item, job.models, self.pool,
-                                   source=job.source, progress=progress)
-                job.run, job.state = run_dir.name, "done"
+                job.done_url = job.fn(progress)
+                job.state = "done"
             except Exception as exc:       # the page reports it; the server keeps running
                 job.error = f"{type(exc).__name__}: {exc}"
                 job.state = "failed"
@@ -386,7 +424,15 @@ def result_page(app: App, run_dir: Path) -> str:
         searched.append(SEARCHED[qsrc])
     searched_txt = ", ".join(searched[:-1]) + (" and " if len(searched) > 1 else "") + searched[-1] if searched else "nothing"
     abstract = item.get("abstract") or ""
-    short = abstract if len(abstract) <= 320 else abstract[:300].rsplit(" ", 1)[0] + "…"
+    # Long text is shown once: the opening, and the rest revealed in place.
+    cut = len(abstract) if len(abstract) <= 320 else len(abstract[:300].rsplit(" ", 1)[0])
+    if cut < len(abstract):
+        text_html = (f'<p><span>{esc(abstract[:cut])}</span><span id="abs-ell">…</span>'
+                     f'<span id="abs-more" hidden>{esc(abstract[cut:])}</span></p>'
+                     '<button type="button" class="btn link" id="abs-toggle" aria-expanded="false" aria-controls="abs-more" '
+                     'style="min-height:32px;padding:0;align-self:flex-start">Show all of the text</button>')
+    else:
+        text_html = f'<p>{esc(abstract)}</p>' if abstract else ""
     src = run.get("item") or {}
     origin = (f'<a href="{esc(src["item_page"])}" target="_blank" rel="noopener">Open in DRUM ↗</a>'
               + (" (edited here)" if src.get("edited") else "")) if src.get("kind") == "drum" else ""
@@ -400,8 +446,7 @@ def result_page(app: App, run_dir: Path) -> str:
     aside = f"""<aside class="card">
 <div class="row" style="justify-content:space-between"><h2>What was searched</h2><a href="/?from={quote(run_dir.name)}">Edit and rerun</a></div>
 <div class="it">{esc(item.get("title") or "(no title)")}</div>
-{f'<p>{esc(short)}</p>' if short else ''}
-{f'<details><summary class="hint" style="cursor:pointer">Show all of the text</summary><p style="margin-top:6px">{esc(abstract)}</p></details>' if short != abstract else ''}
+{text_html}
 {('<div class="chips">' + "".join(f"<span>{esc(s)}</span>" for s in item.get("subjects", [])) + '</div>') if item.get("subjects") else ''}
 {f'<p class="hint">{origin}</p>' if origin else ''}
 <div class="hint sep">Searched on <strong style="color:var(--ink);font-weight:600">{esc(searched_txt)}</strong>. {run.get("candidates", 0)} candidate headings went to the model{"s" if len(models) != 1 else ""}.</div>
@@ -505,6 +550,10 @@ async function copy(t, btn){ try { await navigator.clipboard.writeText(t); } cat
   const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
   const o = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => btn.textContent = o, 1200); }
 document.addEventListener('change', e => { if (e.target.matches('input[data-label]')) draw(); });
+const at = document.getElementById('abs-toggle');
+if (at) at.onclick = () => { const open = at.getAttribute('aria-expanded') !== 'true';
+  document.getElementById('abs-more').hidden = !open; document.getElementById('abs-ell').hidden = open;
+  at.setAttribute('aria-expanded', String(open)); at.textContent = open ? 'Show less' : 'Show all of the text'; };
 const cm = document.getElementById('copy-marc'); if (cm) cm.onclick = () => copy(document.getElementById('marc').textContent, cm);
 const cl = document.getElementById('copy-labels'); if (cl) cl.onclick = () => copy(window._labels.join('\n'), cl);
 draw();
@@ -527,30 +576,60 @@ def job_page(app: App, job: Job) -> str:
                 f'<p>The full details are in the terminal window running <code>fastsub start</code>.</p>'
                 f'<a class="btn" href="/">Back to the form</a></main>')
         return page("Error", "item", body, meta=_meta(app))
-    title = job.item.get("title") or "(no title)"
-    body = (f'<main class="narrow"><h1>Finding headings</h1><p class="lede">{esc(title)}</p>'
+    tab = "collection" if job.heading.startswith("Running the collection") else "item"
+    body = (f'<main class="narrow"><h1>{esc(job.heading)}</h1><p class="lede">{esc(job.title)}</p>'
             f'<div class="card progress" role="status"><span class="spin" aria-hidden="true"></span>'
             f'<span>{esc(job.message)}…</span></div>'
             f'<p class="hint" style="margin-top:14px">This page updates by itself.</p></main>')
-    return page("Working", "item", body, meta=_meta(app), head='<meta http-equiv="refresh" content="2">')
+    return page("Working", tab, body, meta=_meta(app), head='<meta http-equiv="refresh" content="2">')
 
 
-def collection_page(app: App) -> str:
+def collection_page(app: App, *, link: str = "", found: dict | None = None, error: str = "") -> str:
+    """The collection link form; after Find, the collection's name, whether its
+    items are already downloaded, and the model choice; then earlier runs."""
+    from .harvest import cached_harvest
+
+    msg = f'<div class="msg err" role="alert">{esc(error)}</div>' if error else ""
+    run_form = ""
+    if found:
+        prior = cached_harvest(app.ws.collection_dir(found["id"]))
+        if prior:
+            have = (f'{prior["items"]} item records were downloaded on {esc(prior["harvested_at"][:10])}; '
+                    'they will be reused.')
+            refresh = ('<label class="row" style="gap:8px;font-weight:400"><input type="checkbox" name="refresh" value="1"> '
+                       'Download the item records again</label>')
+        else:
+            have, refresh = "The item records will be downloaded from DRUM first.", ""
+        boxes = "".join(f'<label class="row" style="gap:8px;min-height:32px;font-weight:400"><input type="checkbox" name="models" '
+                        f'value="{esc(k)}" checked> {esc(p.display)}</label>' for k, p in PROFILES.items())
+        run_form = f"""<form class="main" method="post" action="/collection/run" style="border-top:1px dashed var(--line)">
+  <input type="hidden" name="coll_id" value="{esc(found["id"])}">
+  <div><div style="font-size:16px"><span style="color:var(--ok)">Found:</span> <strong>{esc(found.get("name") or found["id"])}</strong></div>
+  <div class="hint">{have}</div></div>
+  {refresh}
+  <fieldset class="field"><legend>Models</legend><div class="row" style="gap:6px 18px">{boxes}</div>
+  <span class="hint">With all {len(PROFILES)} models, a heading is suggested when {VOTE_MIN_VOTES} of {VOTE_MIN_MODELS} keep it. Each model works through every item in turn, so a large collection can take a while.</span></fieldset>
+  <div class="row"><button class="btn primary" type="submit">Run collection</button></div>
+</form>"""
     runs = collection_runs(app.ws)
     rows = "".join(
         f'<li><span class="t">{esc((r.get("collection") or {}).get("name") or p.name)}</span>'
         f'<span class="hint">{(r.get("harvest") or {}).get("items", "?")} items · {len(r.get("models") or {})} '
         f'model{"s" if len(r.get("models") or {}) != 1 else ""} · {esc((r.get("started_at") or "")[:10])}</span>'
         f'<a href="/runs/{quote(p.name)}/review.html">Open review page</a></li>' for p, r in runs)
-    listing = (f'<section class="card" aria-labelledby="past"><h2 class="sec-h" id="past">Earlier runs</h2><ul class="list">{rows}</ul></section>'
-               if rows else '<p class="hint">No collection runs yet.</p>')
+    listing = (f'<section class="card" style="margin-top:24px" aria-labelledby="past"><h2 class="sec-h" id="past">Earlier runs</h2><ul class="list">{rows}</ul></section>'
+               if rows else "")
     body = f"""<main class="narrow">
 <h1>Run a whole collection</h1>
-<p class="lede">Suggests headings for every item in a DRUM collection and writes a review page you can read item by item.</p>
-<div class="card" style="padding:20px 24px;margin-bottom:22px">
-<p style="margin:0 0 8px">To start a new run, open another terminal window and type</p>
-<p style="margin:0 0 8px"><code>fastsub compare</code></p>
-<p class="hint" style="margin:0">It asks for the collection link and which models to use. When it finishes, the run appears below. Stop this page first (Ctrl+C in its window) if your graphics card can only hold one model at a time.</p>
+<p class="lede">Suggests headings for every item in a DRUM collection and opens a review page you can read item by item.</p>
+{msg}
+<div class="card">
+<form class="fill" method="post" action="/collection/find">
+  <div class="field"><label for="coll">DRUM collection link</label>
+  <input id="coll" name="collection" type="url" value="{esc(link)}" placeholder="Paste the collection's address from DRUM, or its hdl.handle.net link" required></div>
+  <button class="btn" type="submit">Find</button>
+</form>
+{run_form}
 </div>
 {listing}
 </main>"""
@@ -613,7 +692,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(413, "Too large", "text/plain; charset=utf-8")
             return None
         raw = self.rfile.read(n).decode("utf-8", errors="replace")
-        return {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+        self.multi = parse_qs(raw, keep_blank_values=True)     # repeated fields (model checkboxes)
+        return {k: v[0] for k, v in self.multi.items()}
 
     # -- routes -----------------------------------------------------------
     def do_GET(self) -> None:
@@ -633,7 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 return self._not_found()
             if job.state == "done":
-                return self._redirect(f"/item/{quote(job.run)}")
+                return self._redirect(job.done_url)
             return self._send(200, job_page(app, job))
         if path.startswith("/item/"):
             d = self._run_dir(path[6:])
@@ -655,7 +735,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     return self._send(500, page("Error", "collection",
                                       f'<main class="narrow"><h1>The review page could not be built</h1><p>{esc(str(exc))}</p></main>'))
-            return self._send(200, review.read_bytes())
+            # the file stays standalone; served here it gets a way back to the page
+            back = ('<div style="padding:8px 16px;font:13px system-ui,sans-serif;background:#2b5c8a">'
+                    '<a href="/collection" style="color:#fff">&larr; FAST Subject Assistant</a></div>')
+            return self._send(200, review.read_text(encoding="utf-8").replace("<body>", "<body>" + back, 1))
         return self._not_found()
 
     def do_POST(self) -> None:
@@ -668,6 +751,17 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/fill":
             return self._fill(f)
+        if path == "/collection/find":
+            return self._find_collection(f)
+        if path == "/collection/run":
+            coll = app.collections.get(f.get("coll_id", ""))
+            if not coll:
+                return self._send(200, collection_page(app, error="Paste the collection link and press Find first."))
+            models = [k for k in PROFILES if k in self.multi.get("models", [])]
+            if not models:
+                return self._send(200, collection_page(app, found=coll, error="Choose at least one model."))
+            job = app.submit_collection(coll, models, refresh=f.get("refresh") == "1")
+            return self._redirect(f"/job/{job.id}")
         if path == "/suggest":
             values = {k: f.get(k, "") for k in ("title", "text", "keywords", "drum_id", "mode", "model")}
             if not (f.get("title", "").strip() or f.get("text", "").strip() or split_keywords(f.get("keywords", ""))):
@@ -685,6 +779,22 @@ class Handler(BaseHTTPRequestHandler):
             job = app.submit(item, models, source)
             return self._redirect(f"/job/{job.id}")
         return self._not_found()
+
+    def _find_collection(self, f: dict[str, str]) -> None:
+        import requests
+        from .harvest import CollectionRefError, resolve_collection
+
+        app = self.app
+        link = f.get("collection", "").strip()
+        try:
+            coll = resolve_collection(link)
+        except CollectionRefError as exc:
+            return self._send(200, collection_page(app, link=link, error=str(exc)))
+        except requests.RequestException as exc:
+            return self._send(200, collection_page(app, link=link,
+                                                   error=f"Couldn't reach DRUM ({exc}). Check the internet connection."))
+        app.collections[coll["id"]] = coll
+        return self._send(200, collection_page(app, link=link, found=coll))
 
     def _fill(self, f: dict[str, str]) -> None:
         import requests
