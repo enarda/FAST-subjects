@@ -153,6 +153,20 @@ def test_form_and_validation(site):
     assert code == 200 and "Fill in at least one field" in body
 
 
+def test_form_says_what_to_do_with_the_browser_draft(site):
+    """The page keeps an unsubmitted draft in sessionStorage (driven in a browser
+    separately); here, that each way of arriving tells the script what to do."""
+    app, c = site
+    assert 'data-draft="restore"' in c.get("/")[2]                     # tab switch: bring the draft back
+    body = c.get("/?new=1")[2]
+    assert 'data-draft="fresh"' in body and 'href="/?new=1">Clear' in body
+    body = c.post("/suggest", {"title": "", "text": "", "keywords": "", "mode": "quick"})[2]
+    assert 'data-draft="server"' in body                               # a re-shown form becomes the draft
+    name, page = c.suggest({**FORM, "mode": "quick", "model": "qwen3.5-4b"})
+    assert 'href="/?new=1"' in page                                    # Describe another item starts blank
+    assert 'data-draft="server"' in c.get(f"/?from={quote(name)}")[2]  # Edit and rerun
+
+
 def test_quick_search_writes_a_run_and_keeps_the_model_running(site):
     app, c = site
     name, page = c.suggest({**FORM, "mode": "quick", "model": "qwen3.5-4b"})
