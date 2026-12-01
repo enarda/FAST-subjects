@@ -26,11 +26,11 @@ import requests
 
 from fastsub.drum import ENTERED_TEXT, item_from_form
 from fastsub.server import ModelPool, find_llama_server
-from fastsub.single import SearchIndex, order_models
+from fastsub.engine import SearchIndex, order_models
 from fastsub.web import App, item_from_post, make_server, split_keywords
 from fastsub.workspace import Workspace
 
-from test_workflow import FakeResp, fake_server, fast_zip, home  # noqa: F401  (fixtures)
+from test_workflow import COLL, FakeResp, drum, fake_server, fast_zip, home  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fake server wrapper is a shell script")
 
@@ -81,7 +81,7 @@ class Client:
 
     def req(self, method, path, form=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        body = urlencode(form).encode() if form is not None else None
+        body = urlencode(form, doseq=True).encode() if form is not None else None
         h = {"Host": f"127.0.0.1:{self.port}", **(headers or {})}
         if body is not None:
             h["Content-Type"] = "application/x-www-form-urlencoded"
@@ -97,28 +97,33 @@ class Client:
     def post(self, path, form, **kw):
         return self.req("POST", path, form, **kw)
 
-    def suggest(self, form, timeout=60):
-        """Submit and follow the job to its result page; returns (run name, html)."""
-        code, loc, _ = self.post("/suggest", form)
-        assert code == 303 and loc.startswith("/job/"), (code, loc)
+    def follow(self, path, form, timeout=60):
+        """Post, follow the job until it redirects; returns (final path, html)."""
+        code, loc, body = self.post(path, form)
+        assert code == 303 and loc.startswith("/job/"), (code, loc, body[-400:])
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout:
             code, nxt, body = self.get(loc)
             if code == 303:
-                assert nxt.startswith("/item/")
                 code, _, page = self.get(nxt)
                 assert code == 200
-                return unquote(nxt[len("/item/"):]), page
+                return unquote(nxt), page
             assert "Something went wrong" not in body, body
             time.sleep(0.2)
         raise AssertionError("job did not finish")
+
+    def suggest(self, form, timeout=60):
+        """Submit an item and follow the job to its result page; returns (run name, html)."""
+        where, page = self.follow("/suggest", form, timeout)
+        assert where.startswith("/item/")
+        return where[len("/item/"):], page
 
 
 @pytest.fixture()
 def site(home, fake_server):
     ws = Workspace.open(home)
     index = SearchIndex.load(ws)
-    pool = ModelPool(find_llama_server(), ws.home / "logs", timeout=30)
+    pool = ModelPool(find_llama_server(), timeout=30)
     app = App(ws, index, pool)
     server = make_server(app)
     app.start_worker()
@@ -268,6 +273,48 @@ def test_requests_must_come_from_this_page(site):
     assert code == 403
     assert c.get("/item/..%2F..%2Fvocabulary")[0] == 404
     assert c.get("/job/nope")[0] == 404
+
+
+def test_long_text_is_shown_once_and_expands_in_place(site):
+    app, c = site
+    tail = "The closing sentence names the excavation report only here."
+    text = "Excavations in Annapolis recovered pottery and archaeology finds. " * 6 + tail
+    _, page = c.suggest({**FORM, "text": text, "mode": "quick", "model": "qwen3.5-4b"})
+    assert page.count(tail) == 1                       # one copy of the text, not a summary plus a full copy
+    assert 'id="abs-more" hidden' in page and 'aria-expanded="false"' in page and "Show all of the text" in page
+    _, page = c.suggest({**FORM, "mode": "quick", "model": "qwen3.5-4b"})
+    assert 'id="abs-toggle"' not in page              # short text: no control
+
+
+def test_run_a_collection_from_the_page(site, drum):
+    app, c = site
+    code, _, body = c.get("/collection")
+    assert code == 200 and "DRUM collection link" in body and "fastsub compare" not in body
+    _, _, body = c.post("/collection/find", {"collection": "https://drum.lib.umd.edu/items/" + COLL[:-1] + "0"})
+    assert "msg err" in body
+    _, _, body = c.post("/collection/find", {"collection": f"https://drum.lib.umd.edu/collections/{COLL}"})
+    assert "Found:" in body and "Archaeology in Annapolis" in body and "will be downloaded from DRUM" in body
+    _, _, body = c.post("/collection/run", {"coll_id": COLL})
+    assert "Choose at least one model" in body
+    where, page = c.follow("/collection/run", {"coll_id": COLL, "models": ["qwen3.5-4b", "gemma-4-e4b"]})
+    assert where.startswith("/runs/") and where.endswith("/review.html") and "FAST Subject Review" in page
+    assert '<a href="/collection"' in page and '<a href="/collection"' not in \
+        (app.ws.runs_dir / where.split("/")[2] / "review.html").read_text(encoding="utf-8")   # the file stays standalone
+    run_dir = app.ws.runs_dir / where.split("/")[2]
+    run = json.loads((run_dir / "RUN.json").read_text())
+    assert run["mode"] == "collection" and run["harvest"]["items"] == 3
+    assert list(run["models"]) == ["qwen3.5-4b", "gemma-4-e4b"]
+    assert (run_dir / "summary.md").exists() and (run_dir / "qwen3.5-4b" / "server.log").exists()
+    assert "A geophysical survey of College Creek" in page
+
+    # the second time, the downloaded items are reused unless asked otherwise
+    n_fetch = sum(1 for u, _ in drum if "discover" in u)
+    _, _, body = c.post("/collection/find", {"collection": COLL})
+    assert "will be reused" in body and "Download the item records again" in body
+    c.follow("/collection/run", {"coll_id": COLL, "models": ["qwen3.5-4b"]})
+    assert sum(1 for u, _ in drum if "discover" in u) == n_fetch
+    _, _, body = c.get("/collection")
+    assert body.count("Open review page") == 2
 
 
 def test_collection_tab_lists_collection_runs_only(site):

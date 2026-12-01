@@ -104,6 +104,8 @@ Every item you search is kept (see *Where the files go*), and the most recent on
 
 ### For each collection
 
+The **Whole collection** tab on the same page runs a collection: paste the collection's address from DRUM, press **Find**, choose the models and press **Run collection**. The page shows progress and opens the review page (described in step 6 below) when the run finishes. Earlier runs are listed there too. The same run can be started from a terminal:
+
 5. **Run the comparison.**
    ```
    fastsub compare

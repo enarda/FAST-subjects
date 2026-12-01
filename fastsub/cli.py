@@ -20,14 +20,13 @@ import subprocess
 import sys
 import time
 import webbrowser
-from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
 
 from .constants import __version__
 from .indexing import StaleIndexError
-from .providers import PROFILES, ProfileProvider, parse_overrides
+from .providers import PROFILES, parse_overrides
 from .workspace import Workspace
 
 # ---------------------------------------------------------------------------
@@ -292,15 +291,8 @@ def _need_setup(ws: Workspace, args: argparse.Namespace, yes: bool) -> None:
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
-    from .drum import load_drum_item
-    from .harvest import item_paths
-    from .indexing import load_index
-    from .prune import prune_batch
-    from .prune_compare import write_report
-    from .dense import DenseUnavailable, open_dense
-    from .retrieve import retrieve_for_item
-    from .single import retrieval_record
-    from .server import INSTALL_HELP, ModelServer, ServerError, find_llama_server
+    from .engine import RunInterrupted, SearchIndex, run_collection
+    from .server import INSTALL_HELP, ModelPool, find_llama_server
 
     ws = Workspace.open(args.home)
     yes = args.yes
@@ -317,104 +309,44 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print()
 
     print("Loading the search index...")
-    vectorizer, matrix, meta = load_index(str(ws.index_dir))
-    terms = meta["terms"]
-    dense_index, dense_rec = None, {"enabled": False}
-    if args.no_dense:
-        dense_rec["reason"] = "turned off with --no-dense"
-    else:
-        try:
-            dense_index = open_dense(ws, len(terms))
-            dense_rec = {"enabled": True, **dense_index.record()}
-        except DenseUnavailable as exc:
-            dense_rec["reason"] = str(exc)
-    print("Meaning search: on" if dense_index else f"Meaning search: off ({dense_rec['reason']})")
+    index = SearchIndex.load(ws, use_dense=not args.no_dense)
+    print("Meaning search: on" if index.dense is not None
+          else f"Meaning search: off ({index.dense_rec['reason']})")
 
-    paths = item_paths(coll_dir)[: args.limit] if args.limit else item_paths(coll_dir)
-    print(f"Finding candidate headings for {len(paths)} items...")
-    batch = []
-    for p in paths:
-        item = load_drum_item(p)
-        batch.append((item, retrieve_for_item(item, vectorizer, matrix, terms, dense=dense_index)))
+    def say(msg: str) -> None:
+        print(f"\r{msg}" if msg.startswith("[") else msg)
 
-    run_dir = ws.new_run_dir(coll["name"] or coll["id"])
-    source = json.loads(ws.source_record.read_text(encoding="utf-8")) if ws.source_record.exists() else {}
-    harvest_rec = json.loads((coll_dir / "HARVEST.json").read_text(encoding="utf-8"))
-    overrides = parse_overrides(args.set or [])
-    run_record = {
-        "fastsub_version": __version__,
-        "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "collection": {k: coll.get(k) for k in ("id", "name", "handle")},
-        "harvest": harvest_rec,
-        "fast_vocabulary": source,
-        "retrieval": retrieval_record(dense_index, dense_rec),
-        "constrained_output": not args.no_schema,
-        "sampling_overrides": overrides,
-        "models": {},
-    }
+    def item_progress(step: str, done: int, total: int) -> None:
+        print(f"\r{step}: judging items {done}/{total}", end="", flush=True)
 
-    for n, key in enumerate(models, 1):
-        profile = PROFILES[key]
-        print(f"\n[{n}/{len(models)}] {profile.display}")
-        print(f"  Starting the model. The first time, this downloads {profile.download_gb:.1f} GB "
-              "and can take several minutes.")
-        out = run_dir / key
-        t0 = time.monotonic()
-        entry = {"gguf": profile.gguf, "sampling": {**profile.sampling, **overrides},
-                 "chat_template_kwargs": profile.chat_template_kwargs}
-        try:
-            with ModelServer(profile, binary, out / "server.log", gpu_layers=args.gpu_layers,
-                             tick=lambda s: print(f"  still starting ({_mins(s)})...")) as srv:
-                provider = ProfileProvider(profile, endpoint=srv.endpoint,
-                                           constrain=not args.no_schema, overrides=overrides)
-                served = provider.served_models()
-                if profile.model not in served:
-                    print(f"  Warning: the server reports {served}, expected {profile.model}.")
-                print("  Ready.")
-                counts: dict[str, int] = {}
+    def on_fail(key: str, exc: Exception, more: bool) -> bool:
+        print(f"\n  {exc}")
+        if "memory" in str(exc).lower():
+            print("  The model didn't fit on the graphics card. Try again with part of it on the\n"
+                  f"  main processor: fastsub compare --models {key} --gpu-layers 20")
+        return not more or confirm("Skip this model and continue with the next?", assume_default=True)
 
-                def progress(done: int, total: int, outcome) -> None:
-                    counts[outcome.status] = counts.get(outcome.status, 0) + 1
-                    print(f"\r  Judging items: {done}/{total}", end="", flush=True)
-
-                prune_batch(batch, terms, out, provider=provider,
-                            run_log=out / "runlog.jsonl", progress=progress)
-            print(f"\r  Done in {_mins(time.monotonic() - t0)}. Items with suggestions: {counts.get('ok', 0)}; "
-                  f"none fit: {counts.get('empty', 0)}; answer rejected: {counts.get('rejected', 0)}; "
-                  f"server errors: {counts.get('error', 0)}; no candidates: {counts.get('no_candidates', 0)}")
-            entry["status"] = "completed"
-        except ServerError as exc:
-            print(f"\n  {exc}")
-            if "memory" in str(exc).lower():
-                print("  The model didn't fit on the graphics card. Try again with part of it on the\n"
-                      f"  main processor: fastsub compare --models {key} --gpu-layers 20")
-            entry["status"] = f"failed to start: {exc}".splitlines()[0]
-            if n < len(models) and not confirm("Skip this model and continue with the next?",
-                                               assume_default=True):
-                run_record["models"][key] = entry
-                break
-        except KeyboardInterrupt:
-            print("\n  Stopped. The model has been shut down.")
-            entry["status"] = "interrupted"
-            run_record["models"][key] = entry
-            (run_dir / "RUN.json").write_text(json.dumps(run_record, indent=2), encoding="utf-8")
-            print(f"Partial results are in {run_dir}")
-            return 130
-        run_record["models"][key] = entry
-
-    run_record["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    (run_dir / "RUN.json").write_text(json.dumps(run_record, indent=2), encoding="utf-8")
-
+    pool = ModelPool(binary, gpu_layers=args.gpu_layers)
     try:
-        summary, n_dis = write_report(run_dir, coll["name"] or "")
-    except FileNotFoundError:
+        result = run_collection(ws, index, coll, coll_dir, models, pool, limit=args.limit,
+                                constrain=not args.no_schema, overrides=parse_overrides(args.set or []),
+                                progress=say, item_progress=item_progress, on_fail=on_fail)
+    except RunInterrupted as exc:
+        print("\n  Stopped. The model has been shut down.")
+        print(f"Partial results are in {exc.run_dir}")
+        return 130
+    finally:
+        pool.close()
+
+    if result.summary is None:
         print("\nNo model finished, so there is nothing to report.")
         return 1
-    print("\n" + summary.split("**Result columns.**")[0].strip())
+    run_dir = result.run_dir
+    print("\n" + result.summary.split("**Result columns.**")[0].strip())
     print(f"\nResults are in {run_dir}")
     print("  summary.md          the tables above, with a key to the columns")
-    if n_dis:
-        print(f"  disagreements.csv   {n_dis} items where the models chose differently (opens in Excel)")
+    if result.disagreements:
+        print(f"  disagreements.csv   {result.disagreements} items where the models chose differently (opens in Excel)")
     review = _ensure_review(run_dir, coll["name"] or "")
     if review:
         print("  review.html         each item with every model's headings and reasons (opens in a browser)")
@@ -433,8 +365,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    from .engine import SearchIndex
     from .server import INSTALL_HELP, ModelPool, find_llama_server
-    from .single import SearchIndex
     from .web import App, serve
 
     ws = Workspace.open(args.home)
@@ -447,7 +379,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     index = SearchIndex.load(ws, use_dense=not args.no_dense)
     print("Meaning search: on" if index.dense is not None
           else f"Meaning search: off ({index.dense_rec.get('reason')})")
-    pool = ModelPool(binary, ws.home / "logs", gpu_layers=args.gpu_layers)
+    pool = ModelPool(binary, gpu_layers=args.gpu_layers)
     serve(App(ws, index, pool), port=args.port, open_browser=not args.no_browser)
     return 0
 
