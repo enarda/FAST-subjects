@@ -78,6 +78,42 @@ def resolve_collection(ref: str, endpoint: str = ENDPOINT, session=requests) -> 
     return collection_from_json(obj)
 
 
+def parse_item_ref(text: str) -> tuple[str, str]:
+    """An item link, UUID or handle -> ("uuid" | "handle", value)."""
+    try:
+        return parse_collection_ref(text)
+    except CollectionRefError:
+        raise CollectionRefError(
+            "That doesn't look like a DRUM item link. Open the item in DRUM and copy the "
+            "address from the browser, e.g. https://drum.lib.umd.edu/items/<item ID>, "
+            "or paste its hdl.handle.net link.") from None
+
+
+def resolve_item(ref: str, endpoint: str = ENDPOINT, session=requests) -> dict:
+    """Pasted item link -> the item's DSpace JSON (uuid + metadata), the shape
+    drum.item_from_json reads. Handles go through /pid/find, as for
+    collections. Assumed, not yet checked against the live API: that
+    /core/items/<uuid> returns the same item shape the search endpoint
+    embeds (the collection endpoints were confirmed 2026-09-30)."""
+    kind, value = parse_item_ref(ref)
+    if kind == "uuid":
+        resp = session.get(f"{endpoint}/core/items/{value}", timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM has no item with ID {value}. "
+                                     "Check that the link is to an item, not a collection.")
+    else:
+        resp = session.get(f"{endpoint}/pid/find", params={"id": f"hdl:{value}"}, timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM doesn't recognise the handle {value}.")
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("type") != "item":
+        raise CollectionRefError(
+            f"That link points to a DRUM {obj.get('type', 'object')}, not an item. "
+            "To run a whole collection, use the Whole collection tab.")
+    return obj
+
+
 def harvest_collection(
     collection: dict,
     dest: Path,

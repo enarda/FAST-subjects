@@ -1,6 +1,7 @@
 """The `fastsub` command.
 
     fastsub setup      one time: download FAST from OCLC, convert, build the index
+    fastsub start      open the single-item page: describe one item, get headings
     fastsub compare    paste a DRUM collection link; runs each model, writes a report
     fastsub report     re-show the most recent comparison
 
@@ -296,9 +297,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
     from .indexing import load_index
     from .prune import prune_batch
     from .prune_compare import write_report
-    from .constants import CANDIDATE_TOP_N, DENSE_POOL_N, MAX_PER_BASE_LABEL, RRF_K
     from .dense import DenseUnavailable, open_dense
-    from .retrieve import RETRIEVAL_POOL_N, retrieve_for_item
+    from .retrieve import retrieve_for_item
+    from .single import retrieval_record
     from .server import INSTALL_HELP, ModelServer, ServerError, find_llama_server
 
     ws = Workspace.open(args.home)
@@ -346,11 +347,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "collection": {k: coll.get(k) for k in ("id", "name", "handle")},
         "harvest": harvest_rec,
         "fast_vocabulary": source,
-        "retrieval": {
-            "tfidf_pool": RETRIEVAL_POOL_N, "top_n": CANDIDATE_TOP_N, "max_per_base_label": MAX_PER_BASE_LABEL,
-            "dense": dense_rec,
-            **({"dense_pool": DENSE_POOL_N, "fusion": f"reciprocal rank fusion, k={RRF_K}"} if dense_index else {}),
-        },
+        "retrieval": retrieval_record(dense_index, dense_rec),
         "constrained_output": not args.no_schema,
         "sampling_overrides": overrides,
         "models": {},
@@ -431,6 +428,31 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# start (the single-item page)
+# ---------------------------------------------------------------------------
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    from .server import INSTALL_HELP, ModelPool, find_llama_server
+    from .single import SearchIndex
+    from .web import App, serve
+
+    ws = Workspace.open(args.home)
+    binary = find_llama_server()
+    if not binary:
+        print(INSTALL_HELP)
+        return 1
+    _need_setup(ws, args, args.yes)
+    print("Loading the search index...")
+    index = SearchIndex.load(ws, use_dense=not args.no_dense)
+    print("Meaning search: on" if index.dense is not None
+          else f"Meaning search: off ({index.dense_rec.get('reason')})")
+    pool = ModelPool(binary, ws.home / "logs", gpu_layers=args.gpu_layers)
+    serve(App(ws, index, pool), port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # report
 # ---------------------------------------------------------------------------
 
@@ -476,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="fastsub",
         description="Suggest FAST Topical subject headings for DRUM items.",
-        epilog="Start with `fastsub setup`, then `fastsub compare`.",
+        epilog="Start with `fastsub setup`, then `fastsub start` (one item) or `fastsub compare` (a collection).",
     )
     ap.add_argument("--version", action="version", version=f"fastsub {__version__}")
     common = argparse.ArgumentParser(add_help=False)
@@ -500,6 +522,13 @@ def build_parser() -> argparse.ArgumentParser:
     dev.add_argument("--no-dense", action="store_true", help="word search only, without meaning search (baseline runs)")
     dev.add_argument("--set", action="append", metavar="K=V", help="sampling override, e.g. temperature=0")
     c.set_defaults(func=cmd_compare)
+
+    st = sub.add_parser("start", parents=[common], help="open the single-item page in your browser")
+    st.add_argument("--port", type=int, default=0, help="port on this computer (default: any free port)")
+    st.add_argument("--no-browser", action="store_true", help="print the address without opening a browser")
+    st.add_argument("--gpu-layers", type=int, default=99, help="lower this if a model doesn't fit on the graphics card")
+    st.add_argument("--no-dense", action="store_true", help="word search only, without meaning search")
+    st.set_defaults(func=cmd_start)
 
     r = sub.add_parser("report", parents=[common], help="show the most recent comparison again")
     r.add_argument("run", nargs="?", help="a specific run folder (default: the latest)")

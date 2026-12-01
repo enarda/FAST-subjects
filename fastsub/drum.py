@@ -48,13 +48,19 @@ def _join_values(md: dict, field: str) -> str | None:
 
 def load_drum_item(path: str | Path) -> dict:
     """Load one harvested item JSON and resolve its query_source tier.
+    See item_from_json."""
+    return item_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def item_from_json(item: dict) -> dict:
+    """One DSpace item (uuid + metadata dict) -> the item dict retrieval and
+    prune read, with its query_source tier.
 
     Tier 1: dc.description.abstract, used directly.
     Tier 2: dc.description, only if >= MIN_DESCRIPTION_LEN chars (below that
         it's reliably an administrative note, not content).
     Tier 3 (neither usable): abstract None, query_source "title_subjects".
     """
-    item = json.loads(Path(path).read_text(encoding="utf-8"))
     md = item["metadata"]
 
     abstract = _join_values(md, "dc.description.abstract")
@@ -75,6 +81,28 @@ def load_drum_item(path: str | Path) -> dict:
         ],
         "abstract": text,
         "query_source": source,
+    }
+
+
+# v0.7.0: text a person typed or pasted into the single-item form, rather
+# than a field read from a DRUM record. It may be an abstract or the
+# person's own description; the form does not ask which.
+ENTERED_TEXT = "entered_text"
+
+
+def item_from_form(uuid: str, title: str | None, text: str | None,
+                   subjects: list[str], query_source: str | None = None) -> dict:
+    """The single-item form's fields -> the same item dict item_from_json
+    returns. query_source: ENTERED_TEXT when there is text, title_subjects
+    when there is none; a caller that knows the text is a DRUM record's
+    unedited field passes that record's tier instead."""
+    text = (text or "").strip() or None
+    return {
+        "uuid": uuid,
+        "title": (title or "").strip() or None,
+        "subjects": [s.strip() for s in subjects if s and s.strip()],
+        "abstract": text,
+        "query_source": (query_source or ENTERED_TEXT) if text else "title_subjects",
     }
 
 

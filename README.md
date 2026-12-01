@@ -4,6 +4,8 @@ A research prototype that suggests FAST Topical subject headings for items in DR
 
 **Current state (30 September 2026, version 0.3.0):** the search and filtering steps are built and tested, and each comparison now produces a web page (`review.html`) for reading the results item by item. Earlier in the day the AI filtering step had been tested against a stand-in server only; it has since run on a real collection with one real model (Qwen3.5 4B, 14 items), and the three-model comparison on the full pilot collection remains to be done. The review spreadsheet that records catalogers' decisions is planned and has not been built. No one has measured how accurate the suggestions are. Treat everything below as a description of a work in progress.
 
+> **New in 0.7.0: one item at a time.** `fastsub start` opens a page in your browser where you describe a single item (title, abstract or your own description, the author's keywords) and get suggested headings with reasons and MARC lines. This is now the main way in; running a whole collection stays available. See [For one item](#for-one-item) below.
+
 > **Repository note.** The retrieval revisions of 1 October 2026 (version 0.4.0: stop words in the index, a gentler usage rerank, a per-base-label cap) are in the code and unit-tested; see `docs/phase4-retrieval-revisions.md`. The index must be rebuilt (`fastsub setup --rebuild`) before they take effect, and the before/after verification on the real index is still pending. This README describes the 0.3.0 behavior unless it says otherwise.
 
 ## What it does
@@ -57,7 +59,7 @@ The trial runs each model over the same items and produces a table showing how o
 
 ## Trying it
 
-Everything runs from three short commands typed into a terminal (Terminal on a Mac, PowerShell on Windows). Each command asks for what it needs and suggests an answer; press Enter to accept the suggestion.
+Everything runs from a few short commands typed into a terminal (Terminal on a Mac, PowerShell on Windows). Each command asks for what it needs and suggests an answer; press Enter to accept the suggestion.
 
 ### Once per computer
 
@@ -86,6 +88,19 @@ Everything runs from three short commands typed into a terminal (Terminal on a M
 ### Upgrading from an earlier copy
 
 Replace the files in this folder, then run `pip install .` again and check `fastsub --version`. Anyone editing the code can run `pip install -e .` once instead; the command then follows the folder. Your workspace (vocabulary, downloaded collections, earlier runs) stays as it is, and `fastsub report` builds `review.html` for runs made before 0.3.0.
+
+### For one item
+
+5. **Open the page.**
+   ```
+   fastsub start
+   ```
+   Your browser opens the FAST Subject Assistant. Leave the terminal window open while you use it; press Ctrl+C there to stop. The page runs only on your computer.
+6. **Describe the item.** Fill in any of the three fields: **Title**, **Abstract or description** (paste the abstract, or describe the work in your own words), and **Author's keywords** (separated by semicolons). One field is enough. To start from an item already in DRUM, paste its link into **Start from a DRUM item** and press **Fill in**; you can edit the fields before searching.
+7. **Choose how careful.** **Quick** asks one model (pick which). **Thorough** asks all three in turn and suggests a heading only when two of the three keep it; it takes longer, because each model has to start. The model used last stays running, so the next Quick search starts at once.
+8. **Read the suggestions.** Each suggested heading comes with the model's reason, a link to its FAST record, and (in Thorough) how many models kept it. Untick any you don't want; the MARC lines at the bottom follow your ticks and copy with one button. Headings only one model kept are under **Set aside**, and the candidates no model kept are listed too, so you can add one. When nothing is suggested, the page says why: the models judged that nothing fit, or no usable answer came back, or the search found no candidates.
+
+Every item you search is kept (see *Where the files go*), and the most recent ones are listed under the form so you can reopen them. **Edit and rerun** brings an item back into the form.
 
 ### For each collection
 
@@ -129,7 +144,7 @@ Everything the tool creates lives in one folder, **FAST Subject Assistant**, in 
 |---|---|
 | `vocabulary` | The FAST file, the search index, and `SOURCE.json` recording which FAST release it came from and when |
 | `collections` | The item records downloaded from DRUM, one folder per collection |
-| `runs` | One folder per comparison, named by date and collection. Besides the three result files, each holds `RUN.json` (which collection, models and settings were used) and, per model, a log of every question and answer, so any result can be traced to its inputs |
+| `runs` | One folder per comparison or single item, named by date and collection (or item title). Besides the three result files, each holds `RUN.json` (which collection, models and settings were used) and, per model, a log of every question and answer, so any result can be traced to its inputs |
 
 The AI models themselves are stored by llama.cpp in its own download folder.
 
