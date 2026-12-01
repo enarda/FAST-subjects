@@ -11,7 +11,8 @@ tab runs engine.run_collection (what `fastsub compare` runs) from a pasted
 collection link and opens the run's review page.
 
 Pages
-    GET  /                     the form (?from=<run> refills it from an earlier item)
+    GET  /                     the form (?from=<run> refills it from an earlier item; ?new=1
+                               starts blank, dropping the draft the page keeps in the browser)
     POST /fill                 DRUM item link -> the form, filled in
     POST /suggest              queue the item; redirect to /job/<id>
     GET  /job/<id>             progress (refreshes itself), then redirect to the result
@@ -245,17 +246,31 @@ footer{color:var(--mute);font-size:12px;padding:14px 24px;border-top:1px solid v
 """
 
 
+# Each tab returns to where it was left: an item-tab page (the form, a run in
+# progress, a result) records itself in sessionStorage, and the One item link
+# on the other tab's pages points there. The form itself is "/" (its draft
+# carries the fields; a ?from= refill is not replayed over later edits).
+NAV_SCRIPT = r"""<script>
+(() => { try {
+  const K = 'fastsub.itemPage', tab = document.body.dataset.tab, p = location.pathname;
+  if (tab === 'item') sessionStorage.setItem(K, p === '/' ? '/' : p + location.search);
+  const a = document.querySelector('header nav a[data-tab=item]'), v = sessionStorage.getItem(K);
+  if (a && v && tab !== 'item' && v.startsWith('/')) a.href = v;
+} catch (e) {} })();
+</script>"""
+
+
 def page(title: str, tab: str, body: str, *, meta: str = "", head: str = "") -> str:
-    tabs = (f'<a href="/" class="{"on" if tab == "item" else ""}">One item</a>'
+    tabs = (f'<a href="/" data-tab="item" class="{"on" if tab == "item" else ""}">One item</a>'
             f'<a href="/collection" class="{"on" if tab == "collection" else ""}">Whole collection</a>')
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(title)} · FAST Subject Assistant</title>{head}<style>{CSS}</style></head>
-<body><header><div class="name">FAST Subject Assistant</div><nav aria-label="Mode">{tabs}</nav>
+<body data-tab="{esc(tab)}"><header><div class="name">FAST Subject Assistant</div><nav aria-label="Mode">{tabs}</nav>
 <div class="meta">{esc(meta)}</div></header>
 {body}
 <footer>fastsub {esc(__version__)} · runs on this computer. FAST data: OCLC, Open Data Commons Attribution License (ODC-By).</footer>
-</body></html>"""
+{NAV_SCRIPT}</body></html>"""
 
 
 def _meta(app: App) -> str:
@@ -278,7 +293,39 @@ def _meta(app: App) -> str:
 # Form
 # ---------------------------------------------------------------------------
 
-def form_page(app: App, values: dict | None = None, *, error: str = "", notice: str = "") -> str:
+# The form keeps an unsubmitted draft in the browser tab's sessionStorage, so
+# switching to the Whole collection tab and back doesn't blank it. data-draft
+# says what the page does with it: "server" (the page arrived filled in --
+# DRUM fill, Edit and rerun, a validation message -- and that becomes the
+# draft), "fresh" (Clear / Describe another item: the draft is dropped),
+# "restore" (a plain visit: the draft, if any, fills the fields).
+DRAFT_SCRIPT = r"""<script>
+(() => {
+  const KEY = 'fastsub.itemDraft', IDS = ['title', 'text', 'keywords', 'drum_link'];
+  const f = document.getElementById('item-form'); if (!f) return;
+  const el = id => document.getElementById(id);
+  const get = () => { const d = {}; IDS.forEach(i => d[i] = el(i).value);
+    d.drum_id = f.elements.drum_id.value; d.model = f.elements.model.value;
+    d.mode = (f.querySelector('input[name=mode]:checked') || {}).value; return d; };
+  const put = d => { IDS.forEach(i => { if (typeof d[i] === 'string') el(i).value = d[i]; });
+    if (typeof d.drum_id === 'string') f.elements.drum_id.value = d.drum_id;
+    const r = f.querySelector('input[name=mode][value="' + d.mode + '"]'); if (r) r.checked = true;
+    if ([...f.elements.model.options].some(o => o.value === d.model)) f.elements.model.value = d.model; };
+  const save = () => { try { sessionStorage.setItem(KEY, JSON.stringify(get())); } catch (e) {} };
+  try {
+    if (f.dataset.draft === 'fresh') sessionStorage.removeItem(KEY);
+    else if (f.dataset.draft === 'restore') { const d = JSON.parse(sessionStorage.getItem(KEY) || 'null'); if (d) put(d); }
+    else save();
+  } catch (e) {}
+  document.addEventListener('input', save);
+  document.addEventListener('change', save);
+})();
+</script>"""
+
+
+def form_page(app: App, values: dict | None = None, *, error: str = "", notice: str = "",
+              fresh: bool = False) -> str:
+    draft = "server" if values is not None else "fresh" if fresh else "restore"
     v = {"title": "", "text": "", "keywords": "", "drum_id": "", "drum_link": "",
          "mode": "quick", "model": app.quick_model, **(values or {})}
     opts = "".join(f'<option value="{esc(k)}" {"selected" if k == v["model"] else ""}>{esc(p.display)}</option>'
@@ -305,7 +352,7 @@ def form_page(app: App, values: dict | None = None, *, error: str = "", notice: 
   <input id="drum_link" name="drum_link" type="url" value="{esc(v['drum_link'])}" placeholder="Paste a DRUM or hdl.handle.net link to fill in the fields below"></div>
   <button class="btn" type="submit">Fill in</button>
 </form>
-<form class="main" method="post" action="/suggest">
+<form class="main" method="post" action="/suggest" id="item-form" data-draft="{draft}">
   <input type="hidden" name="drum_id" value="{esc(v['drum_id'])}">
   <div class="field"><label for="title">Title</label>
   <input id="title" name="title" type="text" value="{esc(v['title'])}" maxlength="{TEXT_LIMIT}"></div>
@@ -325,13 +372,13 @@ def form_page(app: App, values: dict | None = None, *, error: str = "", notice: 
   </div></fieldset>
   <div class="row">
     <button class="btn primary" type="submit">Suggest headings</button>
-    <a class="btn link" href="/">Clear</a>
+    <a class="btn link" href="/?new=1">Clear</a>
     <span class="hint" style="margin-left:auto">Title and keywords count more than the description in the word search.</span>
   </div>
 </form>
 </div>
 {recent_html}
-</main>"""
+</main>{DRAFT_SCRIPT}"""
     return page("Describe the item", "item", body, meta=_meta(app))
 
 
@@ -451,7 +498,7 @@ def result_page(app: App, run_dir: Path) -> str:
 {f'<p class="hint">{origin}</p>' if origin else ''}
 <div class="hint sep">Searched on <strong style="color:var(--ink);font-weight:600">{esc(searched_txt)}</strong>. {run.get("candidates", 0)} candidate headings went to the model{"s" if len(models) != 1 else ""}.</div>
 <div class="sep" style="display:flex;flex-direction:column;gap:6px"><div class="lbl" style="font-size:13px">{"Thorough" if len(models) > 1 else "Quick"} · {len(models)} model{"s" if len(models) != 1 else ""}</div>{mstat}</div>
-<a class="btn" href="/" style="align-self:flex-start">Describe another item</a>
+<a class="btn" href="/?new=1" style="align-self:flex-start">Describe another item</a>
 </aside>"""
 
     # -- headings ----------------------------------------------------------
@@ -707,7 +754,7 @@ class Handler(BaseHTTPRequestHandler):
             if qs.get("from"):
                 d = self._run_dir(qs["from"][0])
                 values = values_from_run(d) if d else None
-            return self._send(200, form_page(app, values))
+            return self._send(200, form_page(app, values, fresh="new" in qs))
         if path.startswith("/job/"):
             job = app.jobs.get(path[5:])
             if not job:

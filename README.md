@@ -100,7 +100,7 @@ Replace the files in this folder, then run `pip install .` again and check `fast
 7. **Choose how careful.** **Quick** asks one model (pick which). **Thorough** asks all three in turn and suggests a heading only when two of the three keep it; it takes longer, because each model has to start. The model used last stays running, so the next Quick search starts at once.
 8. **Read the suggestions.** Each suggested heading comes with the model's reason, a link to its FAST record, and (in Thorough) how many models kept it. Untick any you don't want; the MARC lines at the bottom follow your ticks and copy with one button. Headings only one model kept are under **Set aside**, and the candidates no model kept are listed too, so you can add one. When nothing is suggested, the page says why: the models judged that nothing fit, or no usable answer came back, or the search found no candidates.
 
-Every item you search is kept (see *Where the files go*), and the most recent ones are listed under the form so you can reopen them. **Edit and rerun** brings an item back into the form.
+Every item you search is kept (see *Where the files go*), and the most recent ones are listed under the form so you can reopen them. **Edit and rerun** brings an item back into the form. Switching to **Whole collection** and back returns you to where you were, with anything typed but not yet searched still in the form; **Clear** and **Describe another item** start a blank one.
 
 ### For each collection
 

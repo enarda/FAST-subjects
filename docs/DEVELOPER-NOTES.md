@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.7.0, 2026-12-01. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.7.1, 2026-12-01. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -106,6 +106,14 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.7.1 (2026-12-01)
+
+The One item tab no longer comes back blank after a visit to Whole collection (reported: fill from DRUM, Thorough, review the results, switch tabs and back: an empty form).
+
+- **The tab returns to where it was left.** Every item-tab page (form, progress, result) records itself in the browser tab's `sessionStorage` (`NAV_SCRIPT` in `web.page`); the One item link on the collection tab's pages points there. Pages carry `data-tab` on `<body>` and on the nav link.
+- **The form keeps its draft.** Fields (including the hidden DRUM item ID, mode and model) are saved to `sessionStorage` on every edit (`DRAFT_SCRIPT`). The form's `data-draft` says what to do on arrival: `restore` (a plain visit), `server` (the page arrived filled in by DRUM fill, Edit and rerun or a validation message; that becomes the draft), `fresh` (`/?new=1`, now behind Clear and Describe another item: the draft is dropped). `sessionStorage` is per browser tab and ends with it.
+- **Tests:** `test_web.py` +1 (the `data-draft` state for each way of arriving). The scripts were driven in headless Chrome through the reported sequence: back to the result page, then the form with the DRUM-filled item and Thorough, an unsubmitted edit surviving a tab switch and a reload, Clear staying clear. 192 passed, 6 skipped.
 
 ## Changes in 0.7.0 (2026-12-01)
 
