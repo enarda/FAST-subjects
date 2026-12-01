@@ -82,6 +82,8 @@ def _harvest_dir(run_dir: Path, run: dict, items_dir: Path | None) -> Path | Non
     """<home>/runs/<run>/ -> <home>/collections/<collection id>/ (workspace.py layout)."""
     if items_dir:
         return Path(items_dir)
+    if (run_dir / "items").is_dir():      # single-item run (0.7.0): the item is in the run folder
+        return run_dir
     cid = (run.get("collection") or {}).get("id")
     if not cid:
         return None
@@ -363,7 +365,7 @@ const M = D.models, ITEMS = D.items, MI = Object.fromEntries(M.map((m,i)=>[m.key
 const JUDGED = ['ok','empty'];
 const TAG = {topical:'650',geographic:'651',personal:'600',corporate:'610',event:'611',chronological:'648',form:'655',title:'630'};
 const FREE = new Set(['600','610','611','630']);
-const QS = {item_abstract:['Abstract',0],item_description:['Description',0],title_subjects:['Title and keywords only',1],collection_description:['Collection text (fallback)',1]};
+const QS = {item_abstract:['Abstract',0],item_description:['Description',0],title_subjects:['Title and keywords only',1],entered_text:['Entered text',0],collection_description:['Collection text (fallback)',1]};
 const S = {sel:null, cat:'all', q:'', unsel:false, view:'items', scope:'sug'};
 const V = D.meta.vote || {min_models:3, min_votes:2};
 const $ = id => document.getElementById(id);

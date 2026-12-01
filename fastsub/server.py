@@ -145,3 +145,44 @@ class ModelServer:
 
     def __exit__(self, *exc) -> None:
         self.stop()
+
+
+class ModelPool:
+    """Keeps one model server running between requests (v0.7.0, for the
+    single-item page). Asking for the model already running returns its
+    endpoint at once; asking for another stops the running one first, since
+    an 8 GB card holds one. close() stops whatever is running."""
+
+    def __init__(self, binary: str, log_dir: Path, gpu_layers: int = 99,
+                 timeout: float = STARTUP_TIMEOUT_S):
+        self.binary = binary
+        self.log_dir = Path(log_dir)
+        self.gpu_layers = gpu_layers
+        self.timeout = timeout
+        self._key: str | None = None
+        self._srv: ModelServer | None = None
+
+    @property
+    def warm(self) -> str | None:
+        """Profile name of the model currently running, if its process is alive."""
+        if self._srv and self._srv.proc and self._srv.proc.poll() is None:
+            return self._key
+        return None
+
+    def log_path(self, profile: ModelProfile) -> Path:
+        return self.log_dir / f"{profile.name}.server.log"
+
+    def endpoint(self, profile: ModelProfile, tick: Callable[[float], None] | None = None) -> str:
+        if self.warm == profile.name:
+            return self._srv.endpoint
+        self.close()
+        srv = ModelServer(profile, self.binary, self.log_path(profile), gpu_layers=self.gpu_layers,
+                          timeout=self.timeout, tick=tick)
+        srv.__enter__()          # stops itself and raises ServerError if it never gets ready
+        self._key, self._srv = profile.name, srv
+        return srv.endpoint
+
+    def close(self) -> None:
+        if self._srv:
+            self._srv.stop()
+        self._key, self._srv = None, None

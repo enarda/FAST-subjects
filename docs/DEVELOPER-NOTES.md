@@ -1,6 +1,6 @@
 # FAST Subject Assistant: developer notes
 
-Technical companion to the top-level `README.md`, which is written for library staff. Version 0.6.0, 2026-11-18. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
+Technical companion to the top-level `README.md`, which is written for library staff. Version 0.7.0, 2026-12-01. Scope and settled decisions: `fast-subject-assistant-todo.md` in the Claude project (not bundled).
 
 ## Pipeline status
 
@@ -37,6 +37,8 @@ fastsub/
   dense.py          dense (sentence-embedding) retrieval: embedding text, cache, search, DenseIndex; optional extra [dense]
   compare_dense.py  read-only proof: dense retrieval vs TF-IDF on existing runs (imports dense.py)
   audit_pool.py     read-only check: displaced main headings, and crowding under the mode-C Geographic veto (with a mask comparison)
+  single.py         one item through the engine (retrieve, prune per model) into a run folder; SearchIndex; run listings
+  web.py            the single-item page (`fastsub start`): stdlib HTTP server, form, progress, result, collection tab
   __main__.py       python -m fastsub == fastsub
 tests/              one file per phase; test_prune_providers, test_tfidf_native, test_report_html, test_workflow, test_compare_dense, test_audit_pool, test_tokenization, test_fusion (+ conftest.py, fake_llama_server.py)
 docs/               this file; phase5-local-model-comparison.md (decisions, open forks, GGUF sizes)
@@ -53,6 +55,7 @@ Every input is prompted when absent; every prompt has a flag so the commands can
 |---|---|
 | `fastsub setup` | `--fast-file PATH` (zip or marcxml, skips the download), `--rebuild`, `--home`, `--yes` |
 | `fastsub compare` | `--collection LINK\|UUID\|HANDLE`, `--models all\|k1,k2`, `--refresh`, `--gpu-layers N`, `--home`, `--yes`; testing: `--limit N`, `--no-schema`, `--set K=V` |
+| `fastsub start` | `--port N` (default: any free port), `--no-browser`, `--gpu-layers N`, `--no-dense`, `--home`, `--yes` |
 | `fastsub report [RUN_DIR]` | defaults to the newest run with logs; rewrites summary.md and disagreements.csv, builds review.html when absent |
 | `python -m fastsub.report_html RUN_DIR` | builds (or rebuilds) `review.html` and prints the full traceback on failure |
 | `fastsub --version` | prints the installed version; first check when behavior differs from the source folder |
@@ -103,6 +106,19 @@ python -m pytest tests
 `test_report_html.py` covers the payload (categories agree/split/problem/none, rationales, a kept label missing from the candidate set) and the escaping of the embedded JSON. The page's JavaScript was checked separately in headless Chromium (filters, MARC scopes, Summary tab, a `</script>` in an abstract, phone width) and has no automated test.
 
 `test_workflow.py` drives `fastsub setup`, `compare` (flags, prompts, cached items, a model that fails to start, missing llama-server, no terminal; `review.html` exists afterwards) and `report` (including a forced `report_html` failure: exit code 0, reason printed) through the real CLI with a synthetic MARCXML zip, a mocked DRUM API, and `fake_llama_server.py`. DRUM response shapes in the mock were confirmed against `api.drum.lib.umd.edu` on 2026-09-30 (collection JSON, `/pid/find?id=hdl:1903/10991`, `/discover/search/objects` paging: 99 items). Skipped on Windows (the fake-server wrapper is a shell script).
+
+## Changes in 0.7.0 (2026-12-01)
+
+Single-item entry becomes the main way in (direction of 2026-12-01: the LCGFT assistant's shape, one record at a time; collection runs stay). Mockup: the design canvas "FAST Subject Assistant — single-item form".
+
+- **One engine.** `single.run_item` sends one item through `retrieve_for_item` and `prune_batch`, as `compare` does, and writes a run folder in the same layout plus `items/<id>.json` (the item in DSpace shape). `RUN.json` gains `"mode": "single_item"`, `item` (`kind` form or drum, `query_source`, and for DRUM items `item_page` and `edited`) and `candidates`. Per model: `start_s` (0.0 when the model was already running) and `server_log`. `report_html._harvest_dir` reads a run's own `items/`, so `fastsub report <run>` and `review.html` work on single-item runs. `retrieval_record` is shared with `compare`.
+- **`entered_text`**, a fourth `query_source`: text typed or pasted into the form. A DRUM-filled item keeps its record's tier only while its text is unedited (line endings normalized); `report_html` labels it "Entered text".
+- **`server.ModelPool`** keeps one llama-server running between submissions and stops it before starting another model. A thorough run starts with the running model (`single.order_models`). The server log moves to `<home>/logs/<profile>.server.log` for these runs. A submission with no candidates starts no model and writes `no_candidates` records.
+- **`web.py`** (`fastsub start`): `ThreadingHTTPServer` on 127.0.0.1, standard library only. One worker thread runs submissions in order and is the only code that touches the pool; the progress page refreshes every 2 s. Quick = one chosen profile; Thorough = every profile, with the vote rule (`prune_compare.suggested`) when three judge. The result page reads `report_html.build_payload` (one rationale parser for both pages), groups suggestions by facet with their MARC tag, and keeps the null results apart (judged none fit / no usable answer / no candidates). MARC lines are drawn in the page from the ticked boxes by the same rule as `review.html` ("--" → `$x`). The collection tab lists collection runs with their review pages; new collection runs still start from `fastsub compare`.
+- **`drum.item_from_json`** (load_drum_item now wraps it), **`drum.item_from_form`**, **`harvest.resolve_item`** (item link, UUID or handle). `/core/items/<uuid>` is assumed to return the item shape the search endpoint embeds: not yet checked against the live API (api.drum.lib.umd.edu was unreachable from the build environment).
+- **Requests** must carry this server's own host (127.0.0.1 or localhost with its port); posts with any other `Origin` (including `null`) are refused; run names are resolved inside `runs/` only. Pages send `Referrer-Policy: same-origin`: under `no-referrer`, Chrome sends `Origin: null` with form posts, which the first browser test of the page hit.
+- **Tests:** `test_web.py` (14): form validation, quick run and warm reuse, recent items and refill, thorough vote with the running model first, a model that fails to start, none fit, no candidates, `review.html` on a single-item run, DRUM fill (item, collection refused, bad link, unedited tier kept), host and origin checks, collection tab. Real server over a socket, real index from the synthetic FAST zip, `fake_llama_server.py`. 189 passed, 6 skipped. The page was also driven in headless Chrome (form, thorough run, ticking an extra candidate redraws the MARC lines, phone width).
+- **Open:** MARC subfield codes. `parsing.py` keeps subdivision text and drops its code ($v/$x/$y/$z), so both pages write every subdivision as `$x`. Correct codes need the codes kept at parse time and a rebuild (P8); due with the facet registry, when Geographic (`$z`) headings arrive. The Quick default model is the first profile (Ministral 3 8B, the baseline) until the comparison settles the default.
 
 ## Changes in 0.6.0 (2026-11-18)
 
