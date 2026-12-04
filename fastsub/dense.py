@@ -1,8 +1,8 @@
 """Dense (sentence-embedding) retrieval: the second source of the candidate pool.
 
-Lifted from the LCGFT tool's SBERT backend (all-MiniLM-L6-v2, L2-normalized
-embeddings, dot-product search) and proven against TF-IDF on the 2026-10-21
-items before it joined the pipeline (compare_dense, dense-retrieval plan).
+all-MiniLM-L6-v2, L2-normalized embeddings, dot-product search; proven
+against TF-IDF on the 2026-10-21 items before it joined the pipeline
+(compare_dense; DECISIONS.md#dense-retrieval).
 retrieve.retrieve_for_item fuses its ranking with the TF-IDF pool; nothing
 else calls it.
 

@@ -2,21 +2,18 @@
 from __future__ import annotations
 
 import json
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # build/ -> fastsub, lcgft
 
 import pytest
 
 from fastsub.prune import (
-    LocalMinistralProvider, ManualProvider, get_provider, prune_batch,
+    ManualProvider, get_provider, prune_batch,
     prune_item, prune_item_detailed,
 )
-from fastsub.prune_compare import agreement, summarize, write_disagreements
-from fastsub.providers import (
+from fastsub.runs import agreement, summarize, write_disagreements
+from fastsub.models import (
     PROFILES, ProfileProvider, sanitize_completion, selection_schema, serve_command,
 )
 from fastsub.retrieve import FastCandidate
@@ -136,10 +133,7 @@ def test_serve_command_flags():
 
 
 def test_get_provider_dispatch():
-    assert isinstance(get_provider("local_ministral"), LocalMinistralProvider)
     assert isinstance(get_provider("qwen3.5-4b"), ProfileProvider)
-    with pytest.raises(NotImplementedError):
-        get_provider("api")
     with pytest.raises(ValueError):
         get_provider("nope")
 
@@ -178,7 +172,7 @@ def test_no_candidates_skips_provider(server):
     assert Handler.requests == []
 
 
-def test_legacy_providers_unchanged():
+def test_manual_provider():
     good = '[{"label":"Geophysical surveys","rationale":"r"}]'
     assert [r.label for r in prune_item(ITEM, CANDS, {}, ManualProvider(good))] == ["Geophysical surveys"]
     assert prune_item(ITEM, CANDS, {}, ManualProvider("[]")) == []

@@ -1,27 +1,12 @@
-"""Phase 2 — Build the FAST Topical TF-IDF index.
+"""The TF-IDF index over FAST Topical headings: the text each heading is
+indexed as, and building, saving and loading the index.
 
-FAST-specific compose_text and slim_term_record (LCGFT's have no equivalent
-shape: no scope notes, no citation notes, no deletion_note-as-prose, and a
-base_label/subdivisions split LCGFT doesn't have). save_index /
-load_index were lifted out of lcgft.indexing (MIT, same author) so this
-package has no external dependency; see their docstrings for what was
-kept and why.
-
-Diacritic folding needs no separate call here: _TFIDF_PARAMS carries
-strip_accents="unicode", and sklearn's internal implementation of that
-option is NFKD-decompose-and-strip-combining-marks — verified against
-fold_diacritics()'s documented behavior, including its own listed edge
-cases (ø, ł, the click letters in "Ju|'hoan" and "Z̳u'/wa-si"), all exact
-matches. Applied identically by the vectorizer at fit time and transform
-time, so index-time and query-time folding can't drift apart. See
-tests/test_indexing_phase2.py::test_diacritic_folding_matches_fold_diacritics.
-
-v0.4.0: stop_words (see _STOP_WORDS) rides the same property. sklearn removes
-stop words inside the one analyzer that fit_transform() and transform() both
-call, and the fitted vectorizer is what gets pickled, so index and query
-cannot disagree about the list. Any index built before v0.4.0 has no stop
-words and must be rebuilt. From 0.5.2 load_index() refuses an index whose
-saved vectorizer differs from _TFIDF_PARAMS (StaleIndexError).
+One text function, one vectorizer. The fitted vectorizer is what gets
+saved, so index time and query time share one analyzer: diacritic folding
+(strip_accents="unicode", NFKD and drop combining marks), the stop words
+and the token pattern cannot drift apart. load_index refuses an index
+whose saved vectorizer differs from _TFIDF_PARAMS (StaleIndexError).
+DECISIONS.md#one-analyzer
 """
 
 from __future__ import annotations
@@ -36,21 +21,9 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from .constants import BASE_LABEL_WEIGHT, LABEL_WEIGHT, VARIANT_WEIGHT
 
-# English function words, 154 entries, lifted verbatim from drum_resolve.py's
-# _NLTK_FALLBACK (NLTK's English list plus `also` and `among`). Embedded, with
-# no NLTK lookup: an NLTK-then-fallback lookup would give different
-# vocabularies on machines with and without the corpus, and an index must
-# build identically everywhere.
-#
-# Deliberately NOT borrowed from drum_resolve.py: _NLTK_FALLBACK_ES (collides
-# with English FAST content: sea, sin, son), _DOMAIN_EXTRAS (built for
-# abstract topic modeling; would erase FAST label content such as literature,
-# information, evidence, work, form, review), and the len>=4 content-word
-# rule and _SHORT_ACRONYMS (would drop art, law, war, sea, oil, tax).
-#
-# Edge words that can carry FAST meaning (will, can, own, over, under, no,
-# not) stay in the list for v0.4.0; the decision follows the verification
-# report (phase4-retrieval-revisions.md, R1).
+# English function words, 154 entries: NLTK's English list plus `also` and
+# `among`, embedded so the index builds identically on every machine.
+# DECISIONS.md#stop-words says what was left out and why.
 _STOP_WORDS = frozenset((
     "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you", "your",
     "yours", "yourself", "yourselves", "he", "him", "his", "himself", "she", "her",
@@ -78,11 +51,9 @@ _TFIDF_PARAMS = dict(
     min_df=1,
     strip_accents="unicode",
     # Words may hold single hyphens and apostrophes (self-esteem, women's);
-    # a double hyphen separates. Until 0.5.2 the pattern was \b\w[\w'-]*\b,
-    # which read FAST's subdivision separator as part of a word: the label
-    # `Dung beetles--Ecology` indexed as `dung` + `beetles--ecology`, so the
-    # word before each `--` and every subdivision never matched an item's
-    # words. Changing this pattern requires a rebuild (load_index checks).
+    # a double hyphen separates, so a subdivision is its own words.
+    # DECISIONS.md#token-pattern. Changing this requires a rebuild
+    # (load_index checks).
     token_pattern=r"(?u)\b\w[\w']*(?:-\w[\w']*)*\b",
     stop_words=sorted(_STOP_WORDS),
 )
@@ -96,9 +67,9 @@ def compose_text(rec: dict) -> str:
     """label x LABEL_WEIGHT, variants x VARIANT_WEIGHT, base_label x
     BASE_LABEL_WEIGHT additionally when subdivided.
 
-    No scope notes (none exist in FAST). No broader/related labels — 5XX
-    excluded per the Phase 0 decision: 551/510/555/500 cross facets and
-    would smuggle geographic and name vocabulary into topical documents.
+    No scope notes (none exist in FAST). No broader or related labels: the
+    5XX fields (551/510/555/500) cross facets and would carry geographic and
+    name vocabulary into topical documents.
     """
     label = rec["label"]
     parts = [label] * LABEL_WEIGHT
@@ -115,9 +86,8 @@ def compose_text(rec: dict) -> str:
 
 
 def slim_term_record(rec: dict) -> dict:
-    """Metadata stored alongside the index. FAST records are already short
-    — this is closer to a passthrough with defaults than LCGFT's slim
-    version, which drops verbose prose fields FAST doesn't have."""
+    """The record stored beside each row of the index: the normalized
+    record's fields, with defaults."""
     return {
         "fast_id": rec["fast_id"],
         "uri": rec.get("uri", ""),
@@ -139,25 +109,6 @@ def slim_term_record(rec: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Deleted-record side map
-# ---------------------------------------------------------------------------
-
-def build_replaced_by_map(records: list[dict]) -> dict[str, list[str]]:
-    """fast_id -> replaced_by, deleted records only.
-
-    Kept alongside the index, not inside it — deleted records never enter
-    the TF-IDF matrix (excluded below), but their replaced_by redirects are
-    what let a stale heading already sitting in a DRUM item's dc.subject
-    resolve to a current one (Phase 3).
-    """
-    return {
-        rec["fast_id"]: rec.get("replaced_by", [])
-        for rec in records
-        if rec.get("status") == "deleted"
-    }
-
-
-# ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
 
@@ -166,9 +117,7 @@ def unretrievable_terms(
 ) -> list[dict]:
     """Terms whose document vector is empty: every token of the composed text
     was a stop word (or otherwise dropped by the analyzer). An empty row can
-    never score > 0 against any query, so these headings cannot be retrieved.
-    Added with stop_words in v0.4.0 (R1 verification: "enumerate labels whose
-    composed text becomes empty")."""
+    never score > 0 against any query, so these headings cannot be retrieved."""
     nnz_per_row = np.diff(tfidf_matrix.tocsr().indptr)
     return [metadata[i] for i in np.flatnonzero(nnz_per_row == 0)]
 
@@ -179,8 +128,8 @@ def build_tfidf_index(
 ) -> tuple[TfidfVectorizer, sparse.spmatrix, list[dict]]:
     """Build the FAST Topical TF-IDF index.
 
-    Deleted records are excluded here, at index build time — not at parse
-    time, where they're kept so build_replaced_by_map() can still see them.
+    Deleted records are excluded here. The normalized file keeps them, with
+    their replaced_by redirects, so a retired heading can still be traced.
     """
     active = [r for r in records if r.get("status") != "deleted"]
 
@@ -212,15 +161,8 @@ def save_index(
     output_dir: str,
     verbose: bool = True,
 ) -> None:
-    """Persist the FAST TF-IDF index: vectorizer.pkl, tfidf_matrix.npz,
-    metadata.json.
-
-    Lifted from lcgft.indexing.save_tfidf_index. On-disk format is kept
-    byte-compatible with what that function wrote, so an index built
-    before this change (the 331MB real one) loads unchanged. That includes
-    the `resource_type_disciplines` key, which is LCGFT's J-sheet
-    discipline mapping and always `{}` for FAST; it stays in metadata.json
-    as a legacy compatibility key, not as a FAST concept."""
+    """Write the index: vectorizer.pkl, tfidf_matrix.npz and metadata.json
+    ({"terms": [...]}, one slim record per row)."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -231,7 +173,7 @@ def save_index(
 
     with open(out / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(
-            {"resource_type_disciplines": {}, "terms": metadata},
+            {"terms": metadata},
             f,
             ensure_ascii=False,
             indent=2,
@@ -256,11 +198,10 @@ def stale_params(vectorizer: TfidfVectorizer) -> list[str]:
 def load_index(index_dir: str) -> tuple[TfidfVectorizer, sparse.spmatrix, dict]:
     """Load the FAST TF-IDF index. Returns (vectorizer, tfidf_matrix,
     metadata_dict); metadata_dict["terms"] is the slim term list.
-    Lifted from lcgft.indexing.load_tfidf_index.
 
     Raises StaleIndexError when the saved vectorizer's parameters differ from
     _TFIDF_PARAMS: a stale index otherwise loads and searches without
-    complaint, with the old tokenization (P8).
+    complaint, with the old tokenization.
 
     vectorizer.pkl is a pickle: load only indexes this project built."""
     d = Path(index_dir)
@@ -284,7 +225,7 @@ def load_index(index_dir: str) -> tuple[TfidfVectorizer, sparse.spmatrix, dict]:
 
 def load_normalized_jsonl(path: str | Path) -> list[dict]:
     """Stream fast_topical.jsonl into memory. One JSON object per line,
-    matching parsing.py's normalize() output."""
+    matching fast_records.normalize() output."""
     records = []
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:

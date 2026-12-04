@@ -1,29 +1,24 @@
-"""Phase 2 (Index) tests.
+"""The index: compose_text, slim_term_record and build_tfidf_index, some
+against the 20-record fast_topical_sample.jsonl, plus the diacritic-folding
+equivalence proof referenced in index.py's docstring.
 
-compose_text / slim_term_record / build_replaced_by_map / build_tfidf_index
-against the real 20-record fast_topical_sample.jsonl, plus the diacritic-
-folding equivalence proof referenced in indexing.py's module docstring.
-
-Repository note: the tests that read fast_topical_sample.jsonl are skipped
-when that file is absent (it is not in the repository). The skipif guards
-are the only change from the project copy.
+The sample is not in the repository. Tests that read it look in
+$FASTSUB_TEST_DATA (default tests/data) and are skipped when it is absent.
 """
 
 from __future__ import annotations
 
-import sys
+import os
 import unicodedata
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root -> fastsub
 
 import pytest
 from sklearn.feature_extraction.text import TfidfVectorizer, strip_accents_unicode
 
 from fastsub.constants import BASE_LABEL_WEIGHT, LABEL_WEIGHT, VARIANT_WEIGHT
-from fastsub.indexing import (
+from fastsub.index import (
     _TFIDF_PARAMS,
-    build_replaced_by_map,
     build_tfidf_index,
     compose_text,
     load_index,
@@ -32,7 +27,8 @@ from fastsub.indexing import (
     slim_term_record,
 )
 
-SAMPLE_JSONL = Path("/home/claude/fast_topical_sample.jsonl")
+DATA = Path(os.environ.get("FASTSUB_TEST_DATA", Path(__file__).parent / "data"))
+SAMPLE_JSONL = DATA / "fast_topical_sample.jsonl"
 needs_sample = pytest.mark.skipif(not SAMPLE_JSONL.exists(), reason="needs fast_topical_sample.jsonl")
 
 
@@ -67,7 +63,7 @@ def test_compose_text_variants_weighted():
 
 def test_compose_text_excludes_broader_related_and_scope_notes():
     # No scope_note/broader/related keys at all -- and even if present,
-    # compose_text never reads them (5XX excluded per Phase 0 decision)
+    # compose_text never reads them (5XX excluded by the vocabulary survey's decision)
     rec = {
         "label": "L",
         "base_label": "L",
@@ -94,21 +90,6 @@ def test_slim_term_record_carries_fields_retrieve_needs():
 
 
 # ---------------------------------------------------------------------------
-# build_replaced_by_map
-# ---------------------------------------------------------------------------
-
-@needs_sample
-def test_replaced_by_map_matches_real_deleted_records():
-    records = load_normalized_jsonl(SAMPLE_JSONL)
-    mapping = build_replaced_by_map(records)
-    assert mapping == {
-        "fst00793679": ["fst00793677", "fst01411628"],
-        "fst00793685": ["fst01730624"],
-        "fst00793686": ["fst01730625"],
-    }
-
-
-# ---------------------------------------------------------------------------
 # build_tfidf_index
 # ---------------------------------------------------------------------------
 
@@ -122,7 +103,7 @@ def test_build_index_excludes_deleted_records():
     assert all(m["status"] != "deleted" for m in metadata)
 
 
-def test_build_index_shares_tfidf_params_with_lcgft():
+def test_index_strips_accents():
     # strip_accents="unicode" is what makes fold_diacritics() redundant
     # inside compose_text -- confirm it's actually set, not just documented
     assert _TFIDF_PARAMS["strip_accents"] == "unicode"
@@ -141,7 +122,7 @@ def _fold_diacritics_reference(s: str) -> str:
 
 
 def test_diacritic_folding_matches_fold_diacritics():
-    # Includes the todo's own listed edge cases verbatim
+    # The edge cases the vocabulary survey listed
     examples = [
         "ø", "ł", "Ju|'hoan", "Z̳u'/wa-si",
         "café", "naïve", "Kőrösi", "!Kung (African people)",
@@ -163,7 +144,7 @@ def test_diacritic_folding_identical_at_fit_and_transform_time():
 
 
 # ---------------------------------------------------------------------------
-# save_index / load_index round-trip (thin wrappers over lcgft.indexing)
+# save_index / load_index round-trip
 # ---------------------------------------------------------------------------
 
 @needs_sample
@@ -178,8 +159,7 @@ def test_save_and_load_index_round_trip(tmp_path):
     assert loaded_meta["terms"] == metadata
     # A real query vectorized identically before and after the round-trip
     assert (loaded_vectorizer.transform(["Archaeology"]) != vectorizer.transform(["Archaeology"])).nnz == 0
-    # No LCGFT-shaped key leaking into the persisted FAST metadata
-    assert loaded_meta["resource_type_disciplines"] == {}
+    assert set(loaded_meta) == {"terms"}
 
 
 if __name__ == "__main__":

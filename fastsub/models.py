@@ -1,58 +1,59 @@
-"""Phase 5 — local model providers for the prune step.
+"""The judges: the three local models, how a request to one is built, and
+starting and stopping the llama-server that runs it.
 
-Model profiles for the three candidates under test (Ministral 3 8B
-baseline, Qwen3.5-4B, Gemma 4 E4B), one OpenAI-compatible provider that
-speaks to whichever llama-server (or Ollama / vLLM) is running, and the
-llama-server argument list per profile (server.py launches it; the
-`serve` CLI below prints it for running by hand).
+Profiles (Ministral 3 8B, Qwen3.5 4B, Gemma 4 E4B) carry each model's
+GGUF, sampling values from its model card, and display name. One
+OpenAI-compatible provider speaks to whichever server is running.
 
-Two things here matter more than the per-model sampling values:
+Two things matter more than the sampling values:
 
 1. Schema-constrained decoding. complete_for_labels() sends a JSON schema
-   whose `label` field is an enum of the exact candidate labels. The server
-   compiles that to a grammar, so the model *cannot* emit "Geophysical
-   Survey" when the candidate is "Geophysical surveys". That removes the
-   whole-response rejection failure mode the todo flags for small models
-   (Phase 5, verbatim-match strictness) without loosening
-   prune._parse_llm_output, which still validates every response
-   independently. Constrain is on by default; constrain=False gives the
-   unconstrained baseline for an ablation.
+   whose `label` field is an enum of the exact candidate labels, so the
+   model cannot write a label that is not on its list. prune still
+   validates every answer on its own. constrain=False gives the
+   unconstrained baseline. DECISIONS.md#constrained-output
 
-2. Thinking off. Both new models can emit reasoning before the answer.
-   Qwen3.5 thinks by default; Gemma 4 thinks only when `<|think|>` sits at
-   the start of the system prompt. The profile sends
-   chat_template_kwargs={"enable_thinking": False} (needs `--jinja` on
-   llama-server) and sanitize_completion() strips any think block that
-   leaks through, so a stray block cannot turn into a whole-item rejection.
+2. Thinking off. Qwen3.5 thinks by default; Gemma 4 thinks when <|think|>
+   opens the system prompt. The profile sends
+   chat_template_kwargs={"enable_thinking": False} (needs --jinja) and
+   sanitize_completion() strips a think block that leaks through.
 
-Sampling values are the model cards' own recommendations (Ministral 3:
-temperature below 0.1; Qwen3.5-4B non-thinking/general; Gemma 4
-"standardized" set). They are starting points, not tuned for this task --
-see PROFILE NOTES on presence_penalty.
-
-All three load as unsloth UD-Q4_K_XL GGUFs via llama-server -hf, sized for
-an 8 GB card (one model at a time).
+An 8 GB card holds one model, so models run in turn: start, wait until
+/health answers, judge the batch, stop. ModelPool keeps the last one
+running between uses. The first start of each model downloads its GGUF
+through llama-server's -hf, which can take many minutes; the server's own
+output goes to a log in the run folder.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import socket
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any
-from urllib.parse import urlsplit
+from pathlib import Path
+from typing import Any, Callable
 
 import requests
 
 from .constants import (
     PRUNE_CONTEXT_TOKENS,
-    PRUNE_LOCAL_ENDPOINT,
     PRUNE_MAX_SELECTED,
     PRUNE_MAX_TOKENS,
     PRUNE_TEMPERATURE,
     PRUNE_TIMEOUT_SECONDS,
 )
+
+# Where a server started by hand (serve_command) listens, and where a
+# provider made without an endpoint sends its requests. 11434 is also
+# Ollama's default port.
+LOCAL_PORT = 11434
+LOCAL_ENDPOINT = f"http://localhost:{LOCAL_PORT}/v1/chat/completions"
 
 
 # ---------------------------------------------------------------------------
@@ -130,10 +131,6 @@ PROFILES: dict[str, ModelProfile] = {
     ),
 }
 
-# Legacy provider name from before profiles existed -> handled in prune.get_provider().
-LEGACY_ALIASES = {"local_ministral"}
-
-
 # ---------------------------------------------------------------------------
 # Constrained-output schema
 # ---------------------------------------------------------------------------
@@ -143,15 +140,14 @@ def selection_schema(
     max_rationale_chars: int = 300,
     max_items: int = PRUNE_MAX_SELECTED,
 ) -> dict:
-    """JSON schema for the prune response: an array of {label, rationale}
-    where label is an enum over the exact candidate labels.
+    """JSON schema for the answer: an array of {label, rationale} where
+    label is an enum over the exact candidate labels.
 
-    Top-level array on purpose: it matches the prompt's "list of objects"
-    contract and prune._parse_llm_output() unchanged. llama-server,
-    Ollama and vLLM all accept array roots. uniqueItems is omitted (not
-    supported by llama.cpp's grammar converter); _parse_llm_output()
-    already dedupes. maxItems is capped at max_items (PRUNE_MAX_SELECTED)
-    so the grammar cannot produce a whole-list answer."""
+    A top-level array matches the prompt's "list of objects" and
+    prune._parse_llm_output(); llama-server, Ollama and vLLM all accept
+    array roots. uniqueItems is left out (llama.cpp's grammar converter
+    does not support it); _parse_llm_output() dedupes. maxItems is capped
+    at max_items so the grammar cannot produce a whole-list answer."""
     unique = list(dict.fromkeys(labels))
     return {
         "type": "array",
@@ -210,7 +206,7 @@ class ProfileProvider:
     def __init__(
         self,
         profile: ModelProfile,
-        endpoint: str = PRUNE_LOCAL_ENDPOINT,
+        endpoint: str = LOCAL_ENDPOINT,
         constrain: bool = True,
         timeout: float = PRUNE_TIMEOUT_SECONDS,
         max_tokens: int = PRUNE_MAX_TOKENS,
@@ -305,7 +301,7 @@ def serve_args(
     gpu_layers: int = 99,
 ) -> list[str]:
     """llama-server argument list for a profile. One source for both the
-    managed launch (server.ModelServer) and the printed command.
+    managed launch (ModelServer) and the printed command.
 
     --jinja          required for chat_template_kwargs to reach the template
     --no-mmproj      -hf otherwise fetches the vision/audio projector too;
@@ -316,8 +312,8 @@ def serve_args(
     --alias          makes /v1/models report the profile name, so a run
                      can confirm it is talking to the model it started
     """
-    if port is None:   # match PRUNE_LOCAL_ENDPOINT so no --endpoint flag is needed
-        port = urlsplit(PRUNE_LOCAL_ENDPOINT).port or 8080
+    if port is None:
+        port = LOCAL_PORT
     src = ["-hf", profile.gguf] if profile.gguf else ["-m", "/path/to/model.gguf"]
     return [
         binary, *src, "--jinja", "--no-mmproj", "-c", str(ctx),
@@ -331,11 +327,179 @@ def serve_command(profile: ModelProfile, port: int | None = None, ctx: int = PRU
     return " ".join(serve_args(profile, port, ctx))
 
 
-if __name__ == "__main__":
-    import sys
+# ---------------------------------------------------------------------------
+# Running a model
+# ---------------------------------------------------------------------------
 
+STARTUP_TIMEOUT_S = 60 * 60     # first run includes a multi-GB download
+POLL_S = 1.0
+
+INSTALL_HELP = """\
+The AI model runs through llama.cpp, which isn't installed (or isn't on
+this computer's search path). Install it once:
+
+  Mac:      brew install llama.cpp
+  Windows:  winget install llama.cpp
+  Linux:    brew install llama.cpp   (or: conda install -c conda-forge llama.cpp)
+
+Then open a new terminal window and run this command again. If llama.cpp
+is installed somewhere unusual, set FASTSUB_LLAMA_SERVER to the full path
+of the llama-server program."""
+
+
+class ServerError(RuntimeError):
+    pass
+
+
+def find_llama_server() -> str | None:
+    env = os.environ.get("FASTSUB_LLAMA_SERVER")
+    if env:
+        return env if Path(env).exists() else None
+    return shutil.which("llama-server")
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _tail(path: Path, n: int = 15) -> str:
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-n:])
+    except OSError:
+        return ""
+
+
+class ModelServer:
+    """Context manager: `with ModelServer(profile, binary, log) as srv:`
+    then point a ProfileProvider at srv.endpoint."""
+
+    def __init__(
+        self,
+        profile: ModelProfile,
+        binary: str,
+        log_path: Path,
+        ctx: int = PRUNE_CONTEXT_TOKENS,
+        gpu_layers: int = 99,
+        timeout: float = STARTUP_TIMEOUT_S,
+        tick: Callable[[float], None] | None = None,
+    ):
+        self.profile = profile
+        self.port = free_port()
+        self.args = serve_args(profile, self.port, ctx, binary=binary, gpu_layers=gpu_layers)
+        self.log_path = log_path
+        self.timeout = timeout
+        self.tick = tick
+        self.proc: subprocess.Popen | None = None
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base}/v1/chat/completions"
+
+    def __enter__(self) -> "ModelServer":
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log = open(self.log_path, "w", encoding="utf-8")
+        self._log.write(" ".join(self.args) + "\n\n")
+        self._log.flush()
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        self.proc = subprocess.Popen(self.args, stdout=self._log, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, creationflags=flags)
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.stop()
+            raise
+        return self
+
+    def _wait_ready(self) -> None:
+        t0 = time.monotonic()
+        next_tick = 15.0
+        while True:
+            if self.proc.poll() is not None:
+                raise ServerError(
+                    f"{self.profile.display} stopped before it was ready "
+                    f"(exit code {self.proc.returncode}). Last lines of {self.log_path.name}:\n"
+                    + _tail(self.log_path))
+            try:
+                if requests.get(f"{self.base}/health", timeout=2).status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            elapsed = time.monotonic() - t0
+            if elapsed > self.timeout:
+                raise ServerError(f"{self.profile.display} did not become ready within "
+                                  f"{self.timeout / 60:.0f} minutes. See {self.log_path}")
+            if self.tick and elapsed >= next_tick:
+                self.tick(elapsed)
+                next_tick += 15.0
+            time.sleep(POLL_S)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if getattr(self, "_log", None):
+            self._log.close()
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+
+class ModelPool:
+    """Keeps one model server running between uses. Asking for the
+    model already running returns its endpoint at once; asking for another
+    stops the running one first, since an 8 GB card holds one. The server's
+    output goes to the log path given when it starts. close() stops whatever
+    is running."""
+
+    def __init__(self, binary: str, gpu_layers: int = 99, timeout: float = STARTUP_TIMEOUT_S):
+        self.binary = binary
+        self.gpu_layers = gpu_layers
+        self.timeout = timeout
+        self._key: str | None = None
+        self._srv: ModelServer | None = None
+
+    @property
+    def warm(self) -> str | None:
+        """Profile name of the model currently running, if its process is alive."""
+        if self._srv and self._srv.proc and self._srv.proc.poll() is None:
+            return self._key
+        return None
+
+    @property
+    def log_path(self) -> Path | None:
+        """Log of the running server (written from where it was started)."""
+        return self._srv.log_path if self._srv else None
+
+    def endpoint(self, profile: ModelProfile, log_path: Path,
+                 tick: Callable[[float], None] | None = None) -> str:
+        if self.warm == profile.name:
+            return self._srv.endpoint
+        self.close()
+        srv = ModelServer(profile, self.binary, Path(log_path), gpu_layers=self.gpu_layers,
+                          timeout=self.timeout, tick=tick)
+        srv.__enter__()          # stops itself and raises ServerError if it never gets ready
+        self._key, self._srv = profile.name, srv
+        return srv.endpoint
+
+    def close(self) -> None:
+        if self._srv:
+            self._srv.stop()
+        self._key, self._srv = None, None
+
+
+if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "serve" and sys.argv[2] in PROFILES:
         print(serve_command(PROFILES[sys.argv[2]]))
     else:
-        print("usage: python -m fastsub.providers serve <" + "|".join(PROFILES) + ">", file=sys.stderr)
+        print("usage: python -m fastsub.models serve <" + "|".join(PROFILES) + ">", file=sys.stderr)
         raise SystemExit(2)

@@ -23,7 +23,7 @@ Pages
     GET  /runs/<run>/review.html
 
 One worker thread runs submissions and collection runs in order and is the
-only code that starts or stops a model (server.ModelPool keeps the last one running).
+only code that starts or stops a model (models.ModelPool keeps the last one running).
 Requests must name this server as their host, and form posts must come
 from its own pages.
 """
@@ -44,20 +44,14 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import marc
 from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES, __version__
-from .drum import ENTERED_TEXT, item_from_form, item_from_json
-from .providers import PROFILES
-from .engine import (ITEM_PAGE, SearchIndex, collection_runs, new_item_id, run_collection, run_item,
-                     single_runs)
+from .drum import ITEM_PAGE
+from .engine import SearchIndex, collection_runs, new_item_id, run_collection, run_item, single_runs
+from .items import TIERS, item_from_form, item_from_json
+from .models import PROFILES
 from .workspace import Workspace
 
-TAG = {"topical": "650", "geographic": "651", "personal": "600", "corporate": "610",
-       "event": "611", "chronological": "648", "form": "655", "title": "630"}
-SEARCHED = {
-    "item_abstract": "the item's abstract",
-    "item_description": "the item's description",
-    ENTERED_TEXT: "the entered text",
-}
 MODEL_COLORS = ["#2b6cb0", "#c0621a", "#1b8a7a", "#7b4bb3"]
 RECENT_N = 8
 TEXT_LIMIT = 20_000      # characters per field; far above any abstract
@@ -120,7 +114,7 @@ class App:
     def submit_collection(self, coll: dict, models: list[str], refresh: bool) -> Job:
         def fn(say) -> str:
             import requests
-            from .harvest import cached_harvest, harvest_collection
+            from .drum import cached_harvest, harvest_collection
             dest = self.ws.collection_dir(coll["id"])
             if refresh or not cached_harvest(dest):
                 say("Downloading item records from DRUM")
@@ -137,8 +131,7 @@ class App:
             if res.summary is None:
                 raise RuntimeError(f"No model finished, so there is nothing to report. Run folder: {res.run_dir}")
             if not res.review:
-                from .report_html import write_html
-                write_html(res.run_dir, coll.get("name") or "")
+                raise RuntimeError(f"The review page could not be written: {res.review_error}")
             return f"/runs/{quote(res.run_dir.name)}/review.html"
         return self._queue_job("Running the collection", coll.get("name") or coll["id"], fn)
 
@@ -424,13 +417,6 @@ def values_from_run(run_dir: Path) -> dict:
 # Result
 # ---------------------------------------------------------------------------
 
-def _fst(c: dict) -> str | None:
-    if c.get("id") and re.fullmatch(r"fst\d+", c["id"]):
-        return c["id"]
-    m = re.search(r"(\d+)\s*$", c.get("u") or "")
-    return f"fst{m.group(1).zfill(8)}" if m else None
-
-
 def _status_line(r: dict | None, run_status: str | None) -> tuple[str, bool]:
     """(text, is_problem) for one model on this item."""
     if not r:
@@ -450,7 +436,7 @@ def _status_line(r: dict | None, run_status: str | None) -> tuple[str, bool]:
 
 
 def result_page(app: App, run_dir: Path) -> str:
-    from .report_html import build_payload
+    from .review_page import build_payload
 
     run = json.loads((run_dir / "RUN.json").read_text(encoding="utf-8"))
     try:
@@ -467,8 +453,9 @@ def result_page(app: App, run_dir: Path) -> str:
 
     # -- left column ------------------------------------------------------
     searched = [w for w, ok in (("title", item.get("title")), ("keywords", item.get("subjects"))) if ok]
-    if qsrc in SEARCHED and item.get("abstract"):
-        searched.append(SEARCHED[qsrc])
+    tier = TIERS.get(qsrc)
+    if tier and tier.searched and item.get("abstract"):
+        searched.append(tier.searched)
     searched_txt = ", ".join(searched[:-1]) + (" and " if len(searched) > 1 else "") + searched[-1] if searched else "nothing"
     abstract = item.get("abstract") or ""
     # Long text is shown once: the opening, and the rest revealed in place.
@@ -514,8 +501,7 @@ def result_page(app: App, run_dir: Path) -> str:
     multi = len(models) > 1
 
     def row(c: dict, checked: bool, compact: bool = False) -> str:
-        fst = _fst(c)
-        tag = TAG.get(c.get("f") or "topical", "")
+        fst = marc.fst(c.get("id"), c.get("u"))
         whys = "".join(
             f'<span class="why">{f"""<span class="dot" style="background:{colors[k]}" title="{esc(names[k])}"></span>""" if multi else ""}'
             f'{esc(res[k]["why"].get(c["l"], ""))}</span>'
@@ -530,7 +516,7 @@ def result_page(app: App, run_dir: Path) -> str:
                            for k in models)
             votes = (f'<span class="votes"><span style="color:var(--{"ok" if n == len(judged) else "some"})">{n} of {len(judged)} models</span>'
                      f'<span style="display:flex;gap:3px" aria-hidden="true">{dots}</span></span>')
-        data = f'data-label="{esc(c["l"])}" data-fst="{esc(fst or "")}" data-tag="{esc(tag)}"'
+        data = f'data-label="{esc(c["l"])}" data-marc="{esc(c.get("m") or "")}"'
         return (f'<label class="h"><input type="checkbox" {data} {"checked" if checked else ""}>'
                 f'<span class="body"><span class="lab">{esc(c["l"])}</span>'
                 + (f'<a class="fst" href="{esc(c["u"])}" target="_blank" rel="noopener">{esc(fst)}</a>' if fst and c.get("u") else "")
@@ -543,7 +529,7 @@ def result_page(app: App, run_dir: Path) -> str:
             groups.setdefault(c.get("f") or "topical", []).append(c)
         heads = "".join(
             f'<section class="card facet" aria-label="{esc(f.title())} headings"><h2 class="sec-h">{esc(f.title())} '
-            f'<span>{TAG.get(f, "")}</span></h2>{"".join(row(c, True) for c in cs)}</section>'
+            f'<span>{marc.tag(f) or ""}</span></h2>{"".join(row(c, True) for c in cs)}</section>'
             for f, cs in groups.items())
     else:
         heads = ""
@@ -579,7 +565,7 @@ def result_page(app: App, run_dir: Path) -> str:
         more += (f'<details class="card more"><summary>{len(rest)} candidate{"s" if len(rest) != 1 else ""} no model kept</summary>'
                  f'<p class="hint">Listed for checking; tick one to add it to the MARC lines.</p>'
                  f'{"".join(row(c, False, compact=True) for c in rest)}</details>')
-    marc = """<section class="card marc" aria-labelledby="marc-h">
+    marc_box = """<section class="card marc" aria-labelledby="marc-h">
 <div class="row" style="justify-content:space-between"><h2 id="marc-h" style="margin:0;font-size:15px;font-weight:650">MARC lines for the checked headings</h2>
 <div class="row"><button class="btn primary" type="button" id="copy-marc">Copy MARC</button><button class="btn" type="button" id="copy-labels">Copy headings only</button></div></div>
 <pre id="marc" aria-live="polite"></pre>
@@ -587,11 +573,9 @@ def result_page(app: App, run_dir: Path) -> str:
 </section>""" if cands else ""
     script = r"""<script>
 const boxes = () => [...document.querySelectorAll('input[type=checkbox][data-label]')].filter(b => b.checked);
-function line(b){ const p = b.dataset.label.split('--'); const tag = b.dataset.tag || '650';
-  return `${tag} _7 $a ${p[0]}${p.slice(1).map(s => ' $x ' + s).join('')} $2 fast` + (b.dataset.fst ? ` $0 (OCoLC)${b.dataset.fst}` : ''); }
 function draw(){ const seen = new Set(), ls = [];
   boxes().forEach(b => { if (!seen.has(b.dataset.label)) { seen.add(b.dataset.label); ls.push(b); } });
-  const pre = document.getElementById('marc'); if (pre) pre.textContent = ls.map(line).join('\n') || '(no headings checked)';
+  const pre = document.getElementById('marc'); if (pre) pre.textContent = ls.map(b => b.dataset.marc).filter(Boolean).join('\n') || '(no headings checked)';
   window._labels = ls.map(b => b.dataset.label); }
 async function copy(t, btn){ try { await navigator.clipboard.writeText(t); } catch(e) {
   const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
@@ -607,7 +591,7 @@ draw();
 </script>"""
     body = f"""<div class="wrap">{aside}
 <main class="res"><div><h1>{esc(title_line)}</h1>{f'<p class="hint" style="font-size:15px;margin:0">{esc(lede)}</p>' if sug else ''}</div>
-{heads}{null}{more}{marc}
+{heads}{null}{more}{marc_box}
 <p class="hint">Run folder: <code>{esc(str(run_dir))}</code></p>
 </main></div>{script}"""
     return page(item.get("title") or "Suggestions", "item", body, meta=_meta(app))
@@ -634,7 +618,7 @@ def job_page(app: App, job: Job) -> str:
 def collection_page(app: App, *, link: str = "", found: dict | None = None, error: str = "") -> str:
     """The collection link form; after Find, the collection's name, whether its
     items are already downloaded, and the model choice; then earlier runs."""
-    from .harvest import cached_harvest
+    from .drum import cached_harvest
 
     msg = f'<div class="msg err" role="alert">{esc(error)}</div>' if error else ""
     run_form = ""
@@ -777,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
             review = d / "review.html"
             if not review.exists():
                 try:
-                    from .report_html import write_html
+                    from .review_page import write_html
                     write_html(d)
                 except Exception as exc:
                     return self._send(500, page("Error", "collection",
@@ -829,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _find_collection(self, f: dict[str, str]) -> None:
         import requests
-        from .harvest import CollectionRefError, resolve_collection
+        from .drum import CollectionRefError, resolve_collection
 
         app = self.app
         link = f.get("collection", "").strip()
@@ -845,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _fill(self, f: dict[str, str]) -> None:
         import requests
-        from .harvest import CollectionRefError, resolve_item
+        from .drum import CollectionRefError, resolve_item
 
         app = self.app
         link = f.get("drum_link", "").strip()

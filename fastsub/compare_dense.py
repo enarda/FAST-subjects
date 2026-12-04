@@ -1,7 +1,7 @@
 """Dense-retrieval comparison: a read-only proof, outside the pipeline.
 
 Asks one question of existing run folders: what would a sentence-embedding
-search (the LCGFT tool's SBERT backend, lifted) retrieve for the same DRUM
+search (sentence-transformers, all-MiniLM-L6-v2) retrieve for the same DRUM
 items, and how does that compare with the TF-IDF candidates the models
 judged? Nothing here changes retrieval, the index, or any run folder.
 
@@ -59,17 +59,17 @@ from pathlib import Path
 
 import numpy as np
 
-from .constants import CANDIDATE_TOP_N, DENSE_MODEL, __version__
-from .dense import (MODES, DenseUnavailable, Encoder, cache_dir, default_device, dense_search,  # noqa: F401
-                    embed_text, load_or_build_embeddings, query_text, sbert_encoder, source_sha)
-from .drum import load_drum_item
-from .harvest import ITEM_PAGE, item_paths
-from .indexing import StaleIndexError, load_index
-from .prune_compare import load_run_dir, suggested
-from .retrieve import RETRIEVAL_POOL_N, compose_query, retrieve_for_item, search_tfidf
+from .constants import CANDIDATE_TOP_N, DENSE_MODEL, RETRIEVAL_POOL_N, __version__
+from .dense import (MODES, DenseUnavailable, Encoder, default_device, dense_search,
+                    load_or_build_embeddings, query_text, sbert_encoder, source_sha)
+from .drum import ITEM_PAGE, item_paths
+from .index import StaleIndexError, load_index
+from .items import load_item
+from .retrieve import compose_query, retrieve_for_item, search_tfidf
+from .runs import load_run_dir, resolve_run_dir, suggested
 from .workspace import Workspace
 
-DEFAULT_MODEL = DENSE_MODEL           # the LCGFT tool's model (lcgft/config.py)
+DEFAULT_MODEL = DENSE_MODEL
 DEFAULT_DENSE_N = 30                 # same depth as the TF-IDF candidate set
 
 
@@ -123,7 +123,7 @@ def _pct(a: int, b: int) -> str:
 
 
 def summarize(records: list[dict], modes: list[str], meta: dict, sample: int, seed: int) -> str:
-    lines = [f"# Dense retrieval comparison", "",
+    lines = ["# Dense retrieval comparison", "",
              f"fastsub {__version__} · model `{meta['model']}` · {meta['started_at']} · "
              f"dense depth {meta['dense_n']} · TF-IDF top {meta['tfidf_n']} and pool {RETRIEVAL_POOL_N}", "",
              "Runs: " + "; ".join(f"`{r}`" for r in meta["runs"]), "",
@@ -199,7 +199,7 @@ def run(run_dirs: list[Path], ws: Workspace, encoder: Encoder, model_name: str, 
         votes = votes_by_item(load_run_dir(rd))
         say(f"{rd.name}: {len(paths)} items")
         for p in paths:
-            item = load_drum_item(p)
+            item = load_item(p)
             t30 = [c.label for c in retrieve_for_item(item, vectorizer, tfidf, terms)]
             q = compose_query(item)
             pool = [t["label"] for t, _ in search_tfidf(q, vectorizer, tfidf, terms, top_n=RETRIEVAL_POOL_N)] if q.strip() else []
@@ -243,14 +243,6 @@ def run(run_dirs: list[Path], ws: Workspace, encoder: Encoder, model_name: str, 
                                 m, a["rank"], a["label"], a["score"], a["tfidf"], a["usage_wc"], a["broader"]])
     say(f"Wrote {out}")
     return out
-
-
-def resolve_run_dir(rd: Path, ws: Workspace) -> Path:
-    """A run folder given as a path, or as a bare name inside <home>/runs."""
-    for cand in (rd, ws.runs_dir / rd):
-        if (cand / "RUN.json").exists():
-            return cand
-    raise FileNotFoundError(f"no run folder with a RUN.json at {rd} or {ws.runs_dir / rd}")
 
 
 def main(argv: list[str] | None = None) -> int:

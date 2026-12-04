@@ -1,21 +1,13 @@
-"""Native TF-IDF save/load/search (lifted from lcgft; see indexing.py and
-retrieve.py docstrings). Synthetic records only, so these run without the
-sample fixture or any external package."""
+"""TF-IDF save, load and search. Synthetic records only, so these run
+without the sample fixture."""
 
 from __future__ import annotations
 
 import json
-import re
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from fastsub.indexing import build_tfidf_index, load_index, save_index
+from fastsub.index import build_tfidf_index, load_index, save_index
 from fastsub.retrieve import search_tfidf
-
-PKG = Path(__file__).resolve().parent.parent / "fastsub"
-
 
 def _rec(i, label, facet="topical", usage=0):
     return {
@@ -33,21 +25,15 @@ RECS = [
 ]
 
 
-def test_no_lcgft_imports_remain():
-    pat = re.compile(r"^\s*(from|import)\s+lcgft\b", re.M)
-    offenders = [p.name for p in PKG.glob("*.py") if pat.search(p.read_text(encoding="utf-8"))]
-    assert offenders == []
-
-
-def test_index_round_trip_and_legacy_metadata_key(tmp_path):
+def test_index_round_trip(tmp_path):
     v, m, meta = build_tfidf_index(RECS, verbose=False)
     save_index(v, m, meta, str(tmp_path), verbose=False)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["metadata.json", "tfidf_matrix.npz", "vectorizer.pkl"]
     on_disk = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
-    assert set(on_disk) == {"resource_type_disciplines", "terms"}   # format lcgft wrote; old indexes load
+    assert set(on_disk) == {"terms"}
     v2, m2, meta2 = load_index(str(tmp_path))
     assert (m2 != m).nnz == 0
-    assert meta2["terms"] == meta and meta2["resource_type_disciplines"] == {}
+    assert meta2["terms"] == meta
     assert (v2.transform(["Archaeology"]) != v.transform(["Archaeology"])).nnz == 0
 
 
@@ -64,10 +50,3 @@ def test_search_respects_top_n():
     v, m, meta = build_tfidf_index(RECS, verbose=False)
     assert len(search_tfidf("archaeology", v, m, meta, top_n=1)) == 1
 
-
-def test_facet_filter_hook_is_functional():
-    v, m, meta = build_tfidf_index(RECS, verbose=False)
-    ceramic = search_tfidf("ceramic glazes", v, m, meta, facet_filter=["form_genre"])
-    assert [t["label"] for t, _ in ceramic] == ["Ceramic glazes"]
-    assert search_tfidf("ceramic glazes", v, m, meta, facet_filter=["topical"]) == []
-    assert search_tfidf("ceramic glazes", v, m, meta, facet_filter=None)   # default: no filter

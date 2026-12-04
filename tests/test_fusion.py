@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from fastsub import dense
-from fastsub.indexing import build_tfidf_index, save_index
+from fastsub.index import build_tfidf_index
 from fastsub.retrieve import fuse_rrf, retrieve_for_item
 from fastsub.workspace import Workspace
 

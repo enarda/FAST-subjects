@@ -7,7 +7,7 @@ import pickle
 
 import pytest
 
-from fastsub.indexing import (StaleIndexError, _TFIDF_PARAMS, build_tfidf_index, load_index,
+from fastsub.index import (StaleIndexError, _TFIDF_PARAMS, build_tfidf_index, load_index,
                               save_index, stale_params)
 
 

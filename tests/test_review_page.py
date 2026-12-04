@@ -1,4 +1,4 @@
-"""Tests for report_html: the run-folder reader and the page writer.
+"""The review page: the run-folder reader and the page writer.
 
 No browser is needed. The page's behavior (filters, MARC lines, escaping in
 the DOM) was checked by driving it in headless Chromium when it was written;
@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 
-from fastsub.report_html import PAGE_NAME, build_payload, write_html
+from fastsub.review_page import PAGE_NAME, build_payload, write_html
 
 
 def _cand(label, n):
@@ -115,13 +115,6 @@ def test_logged_query_source_wins_and_no_collection_text_is_shown(tmp_path):
     assert by["i3"]["qsrc"] == "title_subjects"
     assert by["i3"]["abstract"] is None
     assert by["i1"]["abstract"] == "Own abstract."
-
-
-def test_pre_050_run_shows_the_collection_text_it_used(tmp_path):
-    run = _make_run(tmp_path)          # logs carry no query_source: a 0.4.0 run
-    by = {i["id"]: i for i in build_payload(run, items_dir=_harvest(tmp_path, "BOILERPLATE"))["items"]}
-    assert (by["i3"]["qsrc"], by["i3"]["abstract"]) == ("collection_description", "BOILERPLATE")
-    assert by["i1"]["qsrc"] == "item_abstract"
 
 
 def test_pre_050_run_without_collection_text_is_labeled_title_subjects(tmp_path):

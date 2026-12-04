@@ -1,32 +1,21 @@
-"""Phase 5 (Prune) tests.
+"""Judging: context resolution, the prompt, strict validation and the
+candidate-set record.
 
-Pure unit tests against synthetic FastCandidate/term data -- no built index
-needed, mirroring the compose_query/rerank_by_usage unit-test section of
-test_retrieve_phase4.py. Provider calls are stubbed with a FakeProvider;
-no network or local model server is touched.
-
-A real end-to-end run against the actual 440,612-record active vocabulary
-(reproducing the todo's documented "College Creek" noise case and its
-"Excavations (Archaeology)" clean-hit case, plus a FakeProvider round-trip
-through the real index) was run separately during development -- not
-included here since it depends on the ~330MB built index, matching why
-test_retrieve_phase4.py's integration test depends on harvest.zip rather
-than inlining it.
+Unit tests against synthetic FastCandidate and term data, with no built
+index. Model calls are stubbed with a FakeProvider; no network or model
+server is touched. An end-to-end run against the full vocabulary depends
+on the ~330MB built index and is not included.
 """
 
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # build/ -> fastsub, lcgft
 
 import pytest
 
 from fastsub.prune import (
     PruneProvider,
-    ResolvedContext,
     build_base_label_index,
     build_prune_prompt,
     get_provider,
@@ -258,19 +247,8 @@ def test_prune_item_no_candidates_short_circuits_without_calling_provider():
 
 
 # ---------------------------------------------------------------------------
-# Provider dispatch -- Ministral local now, API reserved not implemented
+# Provider dispatch
 # ---------------------------------------------------------------------------
-
-def test_get_provider_local_ministral():
-    from fastsub.prune import LocalMinistralProvider
-    provider = get_provider("local_ministral")
-    assert isinstance(provider, LocalMinistralProvider)
-
-
-def test_get_provider_api_not_implemented_yet():
-    with pytest.raises(NotImplementedError):
-        get_provider("api")
-
 
 def test_get_provider_unknown_raises():
     with pytest.raises(ValueError):

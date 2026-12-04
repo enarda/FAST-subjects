@@ -1,7 +1,4 @@
-"""python -m fastsub ...  -- same as the `fastsub` command (see cli.py).
-
-`python -m fastsub normalize <source.marcxml> [output.jsonl]` still works.
-"""
+"""python -m fastsub ...: the same as the `fastsub` command (see cli.py)."""
 
 from __future__ import annotations
 

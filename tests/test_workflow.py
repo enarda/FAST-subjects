@@ -13,19 +13,17 @@ from __future__ import annotations
 
 import csv
 import json
-import os
 import sys
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 import requests
 
 from fastsub import cli
 from fastsub.drum import collection_from_json
-from fastsub.harvest import CollectionRefError, parse_collection_ref
+from fastsub.drum import CollectionRefError, parse_collection_ref
 
 HERE = Path(__file__).resolve().parent
 COLL = "8ba7633f-3468-4118-8467-955ad2faf2db"
@@ -113,8 +111,8 @@ def drum(monkeypatch):
     through real requests."""
     real_get = requests.get
     calls = []
-    monkeypatch.setattr("fastsub.harvest.PAGE_SIZE", 2)
-    monkeypatch.setattr("fastsub.harvest.POLITE_DELAY_S", 0)
+    monkeypatch.setattr("fastsub.drum.PAGE_SIZE", 2)
+    monkeypatch.setattr("fastsub.drum.POLITE_DELAY_S", 0)
 
     def fake_get(url, params=None, **kw):
         if "api.drum.lib.umd.edu" not in url:
@@ -190,7 +188,7 @@ def test_collection_description_falls_back_to_dc_description_and_strips_html():
 
 
 def test_handle_link_resolves(drum):
-    from fastsub.harvest import resolve_collection
+    from fastsub.drum import resolve_collection
     assert resolve_collection("http://hdl.handle.net/1903/10991")["id"] == COLL
 
 
@@ -255,13 +253,13 @@ def test_compare_reuses_cached_items_and_report_reprints(home, drum, fake_server
 
 
 def test_report_says_why_when_review_page_cannot_be_built(home, drum, fake_server, monkeypatch, capsys):
-    """A failure in report_html never fails the command, and the message carries the real reason."""
+    """A failure in the review page never fails the command, and the message carries the real reason."""
     assert cli.main(["compare", "--home", str(home), "--collection", COLL,
                      "--models", "qwen3.5-4b", "--yes"]) == 0
     run_dir = next((home / "runs").iterdir())
     (run_dir / "review.html").unlink()
 
-    import fastsub.report_html as rh
+    import fastsub.review_page as rh
 
     def boom(*a, **k):
         raise RuntimeError("boom")
@@ -270,7 +268,7 @@ def test_report_says_why_when_review_page_cannot_be_built(home, drum, fake_serve
     assert cli.main(["report", "--home", str(home)]) == 0
     out = capsys.readouterr().out
     assert "could not be written: RuntimeError: boom" in out
-    assert "python -m fastsub.report_html" in out
+    assert "python -m fastsub.review_page" in out
     assert not (run_dir / "review.html").exists()
 
 
@@ -296,7 +294,7 @@ def test_missing_llama_server_prints_install_help(home, monkeypatch, capsys):
 
 
 def test_download_fast_streams_to_part_then_renames(tmp_path):
-    from fastsub.fastdata import download_fast
+    from fastsub.vocabulary import download_fast
 
     class Stream:
         headers = {"Content-Length": "6", "Last-Modified": "Thu, 10 Oct 2024 00:00:00 GMT"}

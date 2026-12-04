@@ -25,8 +25,9 @@ from pathlib import Path
 import requests
 
 from .constants import __version__
-from .indexing import StaleIndexError
-from .providers import PROFILES, parse_overrides
+from .engine import mins
+from .index import StaleIndexError
+from .models import PROFILES, parse_overrides
 from .workspace import Workspace
 
 # ---------------------------------------------------------------------------
@@ -70,11 +71,6 @@ def confirm(question: str, default: bool = True, *, assume_default: bool = False
         print("  Please answer y or n.")
 
 
-def _mins(seconds: float) -> str:
-    m, s = divmod(int(seconds), 60)
-    return f"{m}m {s:02d}s" if m else f"{s}s"
-
-
 def _open_folder(path: Path) -> None:
     try:
         if sys.platform == "darwin":
@@ -88,21 +84,13 @@ def _open_folder(path: Path) -> None:
         pass
 
 
-def _ensure_review(run_dir: Path, title: str = "") -> Path | None:
-    """review.html for a run. prune_compare.write_report normally writes it;
-    if that didn't happen (an older prune_compare.py, or an error it swallowed)
-    build it here, and when that fails say why in plain text rather than
-    pointing at a log line that may never have been printed."""
-    page = run_dir / "review.html"
-    if page.exists():
-        return page
-    try:
-        from .report_html import write_html
-        return write_html(run_dir, title)
-    except Exception as exc:
-        print(f"  review.html         could not be written: {type(exc).__name__}: {exc}")
-        print(f'                      full details: python -m fastsub.report_html "{run_dir}"')
-        return None
+def _say_review(review: Path | None, error: str | None, run_dir: Path) -> None:
+    """What happened to review.html, in plain text."""
+    if review:
+        print("  review.html         each item with every model's headings and reasons (opens in a browser)")
+    else:
+        print(f"  review.html         could not be written: {error}")
+        print(f'                      full details: python -m fastsub.review_page "{run_dir}"')
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +99,7 @@ def _ensure_review(run_dir: Path, title: str = "") -> Path | None:
 
 
 def cmd_setup(args: argparse.Namespace, ws: Workspace | None = None) -> int:
-    from .fastdata import FAST_TOPICAL_URL, build_vocabulary, download_fast
+    from .vocabulary import FAST_TOPICAL_URL, build_vocabulary, download_fast
 
     ws = ws or Workspace.open(args.home)
     yes = getattr(args, "yes", False)
@@ -167,7 +155,7 @@ def cmd_setup(args: argparse.Namespace, ws: Workspace | None = None) -> int:
 
     t0 = time.monotonic()
     record = build_vocabulary(ws, source, provenance)
-    print(f"Done in {_mins(time.monotonic() - t0)}. {record['indexed_terms']:,} headings are ready to search.")
+    print(f"Done in {mins(time.monotonic() - t0)}. {record['indexed_terms']:,} headings are ready to search.")
     print(f"Files are in {ws.vocab_dir}")
     _setup_dense(ws, yes)
     print("Next: fastsub compare")
@@ -232,7 +220,7 @@ def _choose_models(arg: str | None, yes: bool) -> list[str]:
 
 
 def _get_collection(args: argparse.Namespace, yes: bool) -> dict:
-    from .harvest import CollectionRefError, resolve_collection
+    from .drum import CollectionRefError, resolve_collection
 
     ref = args.collection
     while True:
@@ -255,7 +243,7 @@ def _get_collection(args: argparse.Namespace, yes: bool) -> dict:
 
 
 def _get_items(ws: Workspace, coll: dict, refresh: bool, yes: bool) -> Path:
-    from .harvest import cached_harvest, harvest_collection
+    from .drum import cached_harvest, harvest_collection
 
     dest = ws.collection_dir(coll["id"])
     prior = cached_harvest(dest)
@@ -292,7 +280,7 @@ def _need_setup(ws: Workspace, args: argparse.Namespace, yes: bool) -> None:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     from .engine import RunInterrupted, SearchIndex, run_collection
-    from .server import INSTALL_HELP, ModelPool, find_llama_server
+    from .models import INSTALL_HELP, ModelPool, find_llama_server
 
     ws = Workspace.open(args.home)
     yes = args.yes
@@ -347,9 +335,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     print("  summary.md          the tables above, with a key to the columns")
     if result.disagreements:
         print(f"  disagreements.csv   {result.disagreements} items where the models chose differently (opens in Excel)")
-    review = _ensure_review(run_dir, coll["name"] or "")
-    if review:
-        print("  review.html         each item with every model's headings and reasons (opens in a browser)")
+    review = result.review
+    _say_review(review, result.review_error, run_dir)
     if not yes and _interactive():
         if review:
             if confirm("Open the results in your browser now?"):
@@ -366,7 +353,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def cmd_start(args: argparse.Namespace) -> int:
     from .engine import SearchIndex
-    from .server import INSTALL_HELP, ModelPool, find_llama_server
+    from .models import INSTALL_HELP, ModelPool, find_llama_server
     from .web import App, serve
 
     ws = Workspace.open(args.home)
@@ -390,7 +377,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    from .prune_compare import write_report
+    from .runs import write_report
 
     ws = Workspace.open(args.home)
     run_dir = Path(args.run).expanduser() if args.run else ws.latest_run()
@@ -399,21 +386,23 @@ def cmd_report(args: argparse.Namespace) -> int:
     title = ""
     if (run_dir / "RUN.json").exists():
         title = json.loads((run_dir / "RUN.json").read_text(encoding="utf-8"))["collection"].get("name") or ""
-    summary, n = write_report(run_dir, title)
-    print(summary)
+    rep = write_report(run_dir, title)
+    print(rep.summary)
     print(f"\nFiles: {run_dir}")
-    if _ensure_review(run_dir, title):
+    if rep.review:
         print("Open review.html in a browser for the per-item view with rationales and MARC lines.")
+    else:
+        _say_review(None, rep.review_error, run_dir)
     return 0
 
 
 # ---------------------------------------------------------------------------
-# normalize (Phase 1 on its own; kept for existing scripts)
+# normalize (the MARCXML-to-JSONL step on its own)
 # ---------------------------------------------------------------------------
 
 
 def cmd_normalize(args: argparse.Namespace) -> int:
-    from .parsing import normalize
+    from .fast_records import normalize
 
     source = Path(args.source)
     output = Path(args.output) if args.output else source.with_suffix(".jsonl")
@@ -466,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("run", nargs="?", help="a specific run folder (default: the latest)")
     r.set_defaults(func=cmd_report)
 
-    n = sub.add_parser("normalize", help="Phase 1 only: MARCXML -> JSONL (developer use)")
+    n = sub.add_parser("normalize", help="FAST MARCXML -> JSONL only (developer use)")
     n.add_argument("source")
     n.add_argument("output", nargs="?")
     n.set_defaults(func=cmd_normalize)

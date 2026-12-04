@@ -1,19 +1,22 @@
-"""Phase 5 — model comparison report.
+"""Run folders: their layout, the status vocabulary, the vote, and the
+report a comparison leaves.
 
-Reads the per-model run logs a `fastsub compare` run leaves in its run
-folder and writes the files a reviewer opens:
+    runs/<stamp> <title or collection>/
+      RUN.json                       mode, provenance, retrieval, per-model status
+      items/<id>.json                single-item runs: the item in DSpace shape
+      <profile>/runlog.jsonl         one record per item: status, kept labels, raw answer
+      <profile>/candidate_sets.jsonl the candidates that model saw
+      <profile>/server.log
+      summary.md, disagreements.csv, review.html      collection runs
 
-    summary.md          status rates, selection size, speed, agreement
-    disagreements.csv   one row per item where the models chose differently
-    review.html         per-item page: headings, rationales, MARC lines
+A model's answer for an item has one status: ok (kept at least one
+heading), empty (judged that none fit), rejected (failed validation; keeps
+nothing), error (no answer from the server), no_candidates (nothing to
+judge). Only ok and empty are judgments.
 
-There is no ground truth yet (Phase 7), so the report measures behavior,
-not accuracy: how often each model produces a usable response, how much it
-selects, how fast, and how much the models agree. Disagreement rows are
-the hand-check queue.
-
-The run itself (retrieve once, then serve and prune each model in turn)
-lives in cli.py; this module is the analysis only.
+With no ground truth, the report measures behavior: how often each model
+gives a usable answer, how much it keeps, how fast, and how much the models
+agree. The disagreement rows are the hand-check queue.
 """
 
 from __future__ import annotations
@@ -22,12 +25,15 @@ import csv
 import json
 import statistics
 from collections import Counter
+from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
 
 from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES
+from .drum import ITEM_PAGE
+from .workspace import Workspace
 
-_JUDGED = ("ok", "empty")   # statuses where the model actually made a judgment
+JUDGED = ("ok", "empty")   # statuses where the model made a judgment
 
 
 def suggested(recs: list[dict | None]) -> list[str] | None:
@@ -37,7 +43,7 @@ def suggested(recs: list[dict | None]) -> list[str] | None:
     otherwise the headings kept by at least VOTE_MIN_VOTES of them, in the
     order they were first kept. An empty answer is a judgment and counts
     toward the models; rejected and error do not."""
-    judged = [r for r in recs if r and r["status"] in _JUDGED]
+    judged = [r for r in recs if r and r["status"] in JUDGED]
     if len(judged) < VOTE_MIN_MODELS:
         return None
     votes = Counter(lab for r in judged for lab in dict.fromkeys(r["included"]))
@@ -56,7 +62,7 @@ def vote_summary(logs: dict[str, list[dict]]) -> str:
         if s is None:
             continue
         voted += 1
-        kept += len({lab for r in recs if r and r["status"] in _JUDGED for lab in r["included"]})
+        kept += len({lab for r in recs if r and r["status"] in JUDGED for lab in r["included"]})
         sugg += len(s)
     return "\n".join([
         f"| items voted on ({VOTE_MIN_MODELS}+ models judged) | items not voted on | headings kept by any model | suggested ({VOTE_MIN_VOTES}+ votes) | set aside |",
@@ -93,7 +99,7 @@ def summarize(logs: dict[str, list[dict]]) -> str:
     for name, recs in logs.items():
         n = len(recs)
         c = Counter(r["status"] for r in recs)
-        judged = [r for r in recs if r["status"] in _JUDGED]
+        judged = [r for r in recs if r["status"] in JUDGED]
         kept = statistics.mean(r["n_included"] for r in judged) if judged else float("nan")
         lat = [r["stats"]["latency_s"] for r in recs if r.get("stats", {}).get("latency_s") is not None]
         toks = [r["stats"]["completion_tokens"] for r in recs if r.get("stats", {}).get("completion_tokens") is not None]
@@ -127,7 +133,7 @@ def agreement(logs: dict[str, list[dict]]) -> tuple[str, list[str]]:
     lines = ["| pair | items both judged | agreement (mean Jaccard) | one empty, other not |", "|---|---:|---:|---:|"]
     for a, b in combinations(by, 2):
         shared = [i for i in by[a] if i in by[b]
-                  and by[a][i]["status"] in _JUDGED and by[b][i]["status"] in _JUDGED]
+                  and by[a][i]["status"] in JUDGED and by[b][i]["status"] in JUDGED]
         if not shared:
             lines.append(f"| {a} vs {b} | 0 | - | - |")
             continue
@@ -137,12 +143,9 @@ def agreement(logs: dict[str, list[dict]]) -> tuple[str, list[str]]:
     return "\n".join(lines), warnings
 
 
-ITEM_PAGE = "https://drum.lib.umd.edu/items/{uuid}"
-
-
 def write_disagreements(logs: dict[str, list[dict]], path: str | Path) -> int:
     """One row per item where the judged models did not select identical
-    sets. Hand-check queue for Phase 7. Title and DRUM link come first so
+    sets: the hand-check queue. Title and DRUM link come first so
     the sheet is readable without looking anything up.
 
     Written UTF-8 with a byte-order mark: Excel on Windows otherwise reads
@@ -157,8 +160,8 @@ def write_disagreements(logs: dict[str, list[dict]], path: str | Path) -> int:
                    + [f"{n} result" for n in names] + [f"{n} kept" for n in names] + ["item_id"])
         for i in ids:
             recs = [by[n].get(i) for n in names]
-            sets = [frozenset(r["included"]) for r in recs if r and r["status"] in _JUDGED]
-            if len(set(sets)) <= 1 and all(r and r["status"] in _JUDGED for r in recs):
+            sets = [frozenset(r["included"]) for r in recs if r and r["status"] in JUDGED]
+            if len(set(sets)) <= 1 and all(r and r["status"] in JUDGED for r in recs):
                 continue
             title = next((r.get("item_title") for r in recs if r and r.get("item_title")), "")
             w.writerow(
@@ -198,9 +201,28 @@ def load_run_dir(run_dir: str | Path) -> dict[str, list[dict]]:
     return logs
 
 
-def write_report(run_dir: str | Path, title: str = "") -> tuple[str, int]:
-    """summary.md + disagreements.csv + review.html in run_dir. Returns
-    (summary text, disagreement row count)."""
+def resolve_run_dir(rd: Path, ws: Workspace) -> Path:
+    """A run folder given as a path, or as a bare name inside <home>/runs."""
+    for cand in (rd, ws.runs_dir / rd):
+        if (cand / "RUN.json").exists():
+            return cand
+    raise FileNotFoundError(f"no run folder with a RUN.json at {rd} or {ws.runs_dir / rd}")
+
+
+@dataclass
+class Report:
+    summary: str
+    disagreements: int
+    review: Path | None          # None when the page could not be written
+    review_error: str | None = None
+
+
+def write_report(run_dir: str | Path, title: str = "") -> Report:
+    """summary.md and disagreements.csv, then review.html, in run_dir.
+
+    The data files come first and the page last, so a page that fails
+    leaves the data written; the failure comes back in review_error for
+    the caller to show."""
     run_dir = Path(run_dir)
     logs = load_run_dir(run_dir)
     if not logs:
@@ -217,9 +239,7 @@ def write_report(run_dir: str | Path, title: str = "") -> tuple[str, int]:
     (run_dir / "summary.md").write_text(text, encoding="utf-8")
     n = write_disagreements(logs, run_dir / "disagreements.csv") if len(logs) > 1 else 0
     try:
-        from .report_html import write_html
-        write_html(run_dir, title)
-    except Exception as exc:   # the page is a convenience; the summary and CSV are already written
-        import logging
-        logging.getLogger(__name__).warning("review.html was not written: %s", exc)
-    return text, n
+        from .review_page import write_html
+        return Report(text, n, write_html(run_dir, title))
+    except Exception as exc:
+        return Report(text, n, None, f"{type(exc).__name__}: {exc}")
