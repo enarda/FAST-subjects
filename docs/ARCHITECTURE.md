@@ -28,7 +28,7 @@ DRUM record or form ──items──> item ──retrieve──> 30 candidates 
 | `items.py` | The item and its text tier; reading items from DSpace JSON or the form |
 | `drum.py` | DRUM's addresses, API and JSON: resolving links, fetching collections and items |
 | `retrieve.py` | The candidate headings for one item |
-| `models.py` | The three model profiles, the request to a model, and the `llama-server` process |
+| `models.py` | The three local model profiles and the remote `api` profile, the request to a model, and the `llama-server` process |
 | `prune.py` | Judging: context, prompt, validation, the run log |
 | `runs.py` | Run folders: layout, status vocabulary, the vote, the report |
 | `marc.py` | MARC subject lines |
@@ -44,7 +44,7 @@ Each piece of knowledge has one home:
 
 - **Tunables:** `constants.py`.
 - **Text tiers** (names, labels, the "searched on" wording): `items.TIERS`.
-- **Model profiles** (GGUF, sampling, display name, size): `models.PROFILES`.
+- **Model profiles** (GGUF, sampling, display name, size): `models.PROFILES`; the remote one, `models.api_profile`.
 - **Statuses** (`ok`, `empty`, `rejected`, `error`, `no_candidates`) and which count as judgments: `runs.JUDGED`.
 - **The vote:** `runs.suggested`.
 - **MARC tags, indicators and subfields:** `marc.py`. Pages receive finished lines; neither page builds one.
@@ -71,7 +71,9 @@ The shape has slots; most growth fills one.
 
 | To add | Fill |
 |---|---|
-| A model | An entry in `models.PROFILES` |
+| A local model | An entry in `models.PROFILES` |
+| A remote model | The `api` profile: `FASTSUB_API_ENDPOINT`, `FASTSUB_API_MODEL`, `FASTSUB_API_KEY` (DECISIONS.md: remote models) |
+| A request shape other than OpenAI chat | A provider beside `models.ProfileProvider`, with the same `complete` and `complete_for_labels` |
 | A text tier | A constant and an entry in `items.TIERS`, set where the item is made |
 | An item source | A function in `items.py` returning the item dict with its tier |
 | A facet | The facet in `fast_records.py`, its tag in `marc.TAG`, its file in `vocabulary.py` |
@@ -90,7 +92,13 @@ Tests run without network, GPU or a model: DRUM is mocked, `tests/fake_llama_ser
 
 The page's JavaScript is checked by driving it in a headless browser; it has no automated test.
 
-Environment: `FASTSUB_HOME` (workspace), `FASTSUB_LLAMA_SERVER` (path to `llama-server` when it is not on `PATH`).
+Environment: `FASTSUB_HOME` (workspace), `FASTSUB_LLAMA_SERVER` (path to `llama-server` when it is not on `PATH`), `FASTSUB_API_ENDPOINT`, `FASTSUB_API_MODEL` and `FASTSUB_API_KEY` (the remote model).
+
+A run with the remote model alone needs no llama.cpp:
+
+```
+fastsub compare --models api
+```
 
 Developer entry points:
 

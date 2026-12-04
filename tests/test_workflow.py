@@ -293,6 +293,48 @@ def test_missing_llama_server_prints_install_help(home, monkeypatch, capsys):
     assert "brew install llama.cpp" in capsys.readouterr().out
 
 
+def test_compare_with_the_api_model_needs_no_llama_cpp(home, drum, monkeypatch, capsys):
+    import socket
+    import subprocess
+    import time
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    proc = subprocess.Popen([sys.executable, str(HERE / "fake_llama_server.py"),
+                             "--port", str(port), "--alias", "remote-model"])
+    try:
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            try:
+                if requests.get(f"{base}/health", timeout=1).status_code == 200:
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(0.1)
+        monkeypatch.setenv("FASTSUB_LLAMA_SERVER", "/nonexistent/llama-server")
+        monkeypatch.setenv("FASTSUB_API_ENDPOINT", f"{base}/v1/chat/completions")
+        monkeypatch.setenv("FASTSUB_API_MODEL", "remote-model")
+        assert cli.main(["compare", "--home", str(home), "--collection", COLL,
+                         "--models", "api", "--yes"]) == 0
+    finally:
+        proc.terminate()
+        proc.wait()
+    assert f"sending item text to 127.0.0.1:{port}" in capsys.readouterr().out
+    run_dir = next((home / "runs").iterdir())
+    run = json.loads((run_dir / "RUN.json").read_text())
+    assert list(run["models"]) == ["api"] and run["models"]["api"]["status"] == "completed"
+    assert run["models"]["api"]["endpoint"] == f"{base}/v1/chat/completions"
+    assert "server_log" not in run["models"]["api"]
+    log = [json.loads(l) for l in (run_dir / "api" / "runlog.jsonl").read_text().splitlines()]
+    assert {r["status"] for r in log} == {"ok"}
+
+
+def test_api_model_without_its_settings_explains_itself(home, drum, fake_server, monkeypatch, capsys):
+    monkeypatch.delenv("FASTSUB_API_ENDPOINT", raising=False)
+    assert cli.main(["compare", "--home", str(home), "--collection", COLL, "--models", "api", "--yes"]) == 1
+    assert "FASTSUB_API_ENDPOINT" in capsys.readouterr().err
+
+
 def test_download_fast_streams_to_part_then_renames(tmp_path):
     from fastsub.vocabulary import download_fast
 

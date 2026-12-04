@@ -21,7 +21,7 @@ from typing import Any, Callable, Protocol
 
 import requests
 
-from .models import PROFILES, ProfileProvider
+from .models import ProfileProvider, get_profile
 from .retrieve import FastCandidate
 
 log = logging.getLogger(__name__)
@@ -172,11 +172,9 @@ class ManualProvider:
 
 
 def get_provider(name: str, **kwargs: Any) -> PruneProvider:
-    """The provider for a key of models.PROFILES; kwargs go to
+    """The provider for a key of models.PROFILES or "api"; kwargs go to
     ProfileProvider (endpoint, constrain, overrides, ...)."""
-    if name in PROFILES:
-        return ProfileProvider(PROFILES[name], **kwargs)
-    raise ValueError(f"unknown prune provider: {name!r}")
+    return ProfileProvider(get_profile(name), **kwargs)
 
 
 # ---------------------------------------------------------------------------

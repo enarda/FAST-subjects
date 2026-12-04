@@ -14,7 +14,8 @@ from fastsub.prune import (
 )
 from fastsub.runs import agreement, summarize, write_disagreements
 from fastsub.models import (
-    PROFILES, ProfileProvider, sanitize_completion, selection_schema, serve_command,
+    PROFILES, ModelPool, ProfileProvider, ServerError, api_profile, sanitize_completion,
+    selection_schema, serve_command,
 )
 from fastsub.retrieve import FastCandidate
 
@@ -32,12 +33,14 @@ ITEM = {"uuid": "i1", "title": "A Geophysical Survey", "subjects": [], "abstract
 
 class Handler(BaseHTTPRequestHandler):
     requests: list = []
+    auth: list = []
     reply = staticmethod(lambda body: (200, {"choices": [{"message": {"content": "[]"},
                                                          "finish_reason": "stop"}]}))
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Handler.requests.append(body)
+        Handler.auth.append(self.headers.get("Authorization"))
         code, payload = Handler.reply(body)
         raw = json.dumps(payload).encode()
         self.send_response(code)
@@ -60,6 +63,7 @@ class Handler(BaseHTTPRequestHandler):
 @pytest.fixture()
 def server():
     Handler.requests = []
+    Handler.auth = []
     srv = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_port}/v1/chat/completions"
@@ -132,10 +136,34 @@ def test_serve_command_flags():
     assert "--port 11434" in c
 
 
-def test_get_provider_dispatch():
+def test_get_provider_dispatch(monkeypatch):
     assert isinstance(get_provider("qwen3.5-4b"), ProfileProvider)
     with pytest.raises(ValueError):
         get_provider("nope")
+    monkeypatch.delenv("FASTSUB_API_ENDPOINT", raising=False)
+    with pytest.raises(ValueError, match="FASTSUB_API_ENDPOINT"):
+        get_provider("api")
+
+
+def test_api_profile_from_environment():
+    assert api_profile({}) is None
+    with pytest.raises(ValueError, match="FASTSUB_API_MODEL"):
+        api_profile({"FASTSUB_API_ENDPOINT": "https://example.org/v1/chat/completions"})
+    p = api_profile({"FASTSUB_API_ENDPOINT": "https://example.org/v1/chat/completions",
+                     "FASTSUB_API_MODEL": "some-model"})
+    assert p.name == "api" and p.remote and p.model == "some-model" and not p.gguf
+    assert p.sampling == PROFILES["ministral-3-8b"].sampling and not p.chat_template_kwargs
+    assert not any(q.remote for q in PROFILES.values())
+
+
+def test_pool_starts_nothing_for_a_remote_model(tmp_path):
+    p = api_profile({"FASTSUB_API_ENDPOINT": "https://example.org/v1/chat/completions",
+                     "FASTSUB_API_MODEL": "some-model"})
+    pool = ModelPool(None)
+    assert pool.endpoint(p, tmp_path / "server.log") == "https://example.org/v1/chat/completions"
+    assert pool.warm is None and not (tmp_path / "server.log").exists()
+    with pytest.raises(ServerError, match="llama.cpp"):
+        pool.endpoint(PROFILES["qwen3.5-4b"], tmp_path / "server.log")
 
 
 # -- over HTTP ---------------------------------------------------------------
@@ -150,6 +178,21 @@ def test_constrained_roundtrip_and_stats(server):
         "Geophysical surveys", "Excavations (Archaeology)", "Creek Indians--Art"]
     assert out.stats["prompt_tokens"] == 100 and out.stats["constrained"] is True
     assert p.served_models() == ["qwen"]
+
+
+def test_api_provider_goes_to_its_endpoint_with_its_key(server, monkeypatch):
+    monkeypatch.setenv("FASTSUB_API_ENDPOINT", server)
+    monkeypatch.setenv("FASTSUB_API_MODEL", "some-model")
+    monkeypatch.setenv("FASTSUB_API_KEY", "k-123")
+    reply_with('[{"label":"Geophysical surveys","rationale":"fits"}]')
+    p = get_provider("api")
+    assert prune_item_detailed(ITEM, CANDS, {}, p).status == "ok"
+    sent = Handler.requests[0]
+    assert sent["model"] == "some-model" and "chat_template_kwargs" not in sent
+    assert "response_format" in sent and Handler.auth == ["Bearer k-123"]
+    monkeypatch.delenv("FASTSUB_API_KEY")
+    get_provider("api").complete("x")
+    assert Handler.auth[-1] is None
 
 
 def test_empty_vs_rejected_vs_error(server):

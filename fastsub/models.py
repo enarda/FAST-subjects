@@ -1,9 +1,16 @@
-"""The judges: the three local models, how a request to one is built, and
-starting and stopping the llama-server that runs it.
+"""The judges: the three local models, the remote `api` model, how a
+request to one is built, and starting and stopping the llama-server that
+runs a local one.
 
 Profiles (Ministral 3 8B, Qwen3.5 4B, Gemma 4 E4B) carry each model's
 GGUF, sampling values from its model card, and display name. One
 OpenAI-compatible provider speaks to whichever server is running.
+
+The `api` profile is a remote model, built from FASTSUB_API_ENDPOINT,
+FASTSUB_API_MODEL and FASTSUB_API_KEY when the first is set. Nothing is
+started for it; requests go to its endpoint, so item text leaves the
+computer. It is chosen only by name, never as part of "all".
+DECISIONS.md#remote-models
 
 Two things matter more than the sampling values:
 
@@ -70,6 +77,12 @@ class ModelProfile:
     notes: str = ""
     display: str = ""               # human-facing name for prompts and reports
     download_gb: float = 0.0        # GGUF size at the chosen quant, for the first-run notice
+    endpoint: str = ""              # set for a remote model: its chat-completions URL
+    api_key_env: str = ""           # environment variable holding its key, sent as a bearer token
+
+    @property
+    def remote(self) -> bool:
+        return bool(self.endpoint)
 
 
 PROFILES: dict[str, ModelProfile] = {
@@ -130,6 +143,42 @@ PROFILES: dict[str, ModelProfile] = {
         download_gb=5.13,
     ),
 }
+
+# The remote model. DECISIONS.md#remote-models
+API = "api"
+API_ENDPOINT_ENV = "FASTSUB_API_ENDPOINT"
+API_MODEL_ENV = "FASTSUB_API_MODEL"
+API_KEY_ENV = "FASTSUB_API_KEY"
+
+
+def api_profile(env: Any = None) -> ModelProfile | None:
+    """The `api` profile from the environment, or None when
+    FASTSUB_API_ENDPOINT is not set. The endpoint is an OpenAI-compatible
+    chat-completions URL; FASTSUB_API_MODEL is the model it should run."""
+    env = os.environ if env is None else env
+    endpoint = env.get(API_ENDPOINT_ENV, "").strip()
+    if not endpoint:
+        return None
+    model = env.get(API_MODEL_ENV, "").strip()
+    if not model:
+        raise ValueError(f"{API_ENDPOINT_ENV} is set, so {API_MODEL_ENV} must name the model to run there.")
+    return ModelProfile(
+        name=API, model=model, sampling={"temperature": PRUNE_TEMPERATURE},
+        display=f"API: {model}", endpoint=endpoint, api_key_env=API_KEY_ENV,
+    )
+
+
+def get_profile(key: str) -> ModelProfile:
+    """A key of PROFILES, or "api" when it is set up."""
+    if key in PROFILES:
+        return PROFILES[key]
+    if key == API:
+        profile = api_profile()
+        if profile is None:
+            raise ValueError(f"The api model needs {API_ENDPOINT_ENV} and {API_MODEL_ENV} set.")
+        return profile
+    raise ValueError(f"unknown model: {key!r}")
+
 
 # ---------------------------------------------------------------------------
 # Constrained-output schema
@@ -206,7 +255,7 @@ class ProfileProvider:
     def __init__(
         self,
         profile: ModelProfile,
-        endpoint: str = LOCAL_ENDPOINT,
+        endpoint: str = "",
         constrain: bool = True,
         timeout: float = PRUNE_TIMEOUT_SECONDS,
         max_tokens: int = PRUNE_MAX_TOKENS,
@@ -215,12 +264,14 @@ class ProfileProvider:
     ):
         self.profile = profile
         self.name = profile.name + ("" if constrain else "+unconstrained")
-        self.endpoint = endpoint
+        self.endpoint = endpoint or profile.endpoint or LOCAL_ENDPOINT
         self.constrain = constrain
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.sampling = {**profile.sampling, **(overrides or {})}
         self._http = session or requests
+        key = os.environ.get(profile.api_key_env, "") if profile.api_key_env else ""
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.last_stats: dict[str, Any] = {}
 
     # -- request construction (pure; unit-tested without a server) ---------
@@ -256,7 +307,7 @@ class ProfileProvider:
 
     def _post(self, body: dict) -> str:
         t0 = time.perf_counter()
-        resp = self._http.post(self.endpoint, json=body, timeout=self.timeout)
+        resp = self._http.post(self.endpoint, json=body, headers=self.headers, timeout=self.timeout)
         elapsed = time.perf_counter() - t0
         resp.raise_for_status()
         data = resp.json()
@@ -275,7 +326,7 @@ class ProfileProvider:
         """Ask the server what it has loaded (GET /v1/models). Cheap sanity
         check that the port you think is Qwen is not still Ministral."""
         url = self.endpoint.replace("/chat/completions", "/models")
-        resp = self._http.get(url, timeout=10)
+        resp = self._http.get(url, headers=self.headers, timeout=10)
         resp.raise_for_status()
         return [m.get("id", "?") for m in resp.json().get("data", [])]
 
@@ -459,9 +510,10 @@ class ModelPool:
     model already running returns its endpoint at once; asking for another
     stops the running one first, since an 8 GB card holds one. The server's
     output goes to the log path given when it starts. close() stops whatever
-    is running."""
+    is running. A remote model starts nothing: its endpoint comes back as
+    it is and the running local model, if any, stays up."""
 
-    def __init__(self, binary: str, gpu_layers: int = 99, timeout: float = STARTUP_TIMEOUT_S):
+    def __init__(self, binary: str | None, gpu_layers: int = 99, timeout: float = STARTUP_TIMEOUT_S):
         self.binary = binary
         self.gpu_layers = gpu_layers
         self.timeout = timeout
@@ -482,8 +534,12 @@ class ModelPool:
 
     def endpoint(self, profile: ModelProfile, log_path: Path,
                  tick: Callable[[float], None] | None = None) -> str:
+        if profile.remote:
+            return profile.endpoint
         if self.warm == profile.name:
             return self._srv.endpoint
+        if not self.binary:
+            raise ServerError(INSTALL_HELP)
         self.close()
         srv = ModelServer(profile, self.binary, Path(log_path), gpu_layers=self.gpu_layers,
                           timeout=self.timeout, tick=tick)

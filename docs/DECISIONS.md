@@ -153,6 +153,16 @@ Before 0.8.0 the single-item page wrote `_7` on every tag; it now writes the sam
 
 Three local models fit an 8 GB graphics card at 4-bit quantization (unsloth `UD-Q4_K_XL`): Ministral 3 8B (5.29 GB, the baseline), Qwen3.5 4B (2.91 GB), Gemma 4 E4B (5.13 GB; "4B effective" is compute, the file holds about 8B parameters). Each runs in its own `llama-server`, started on a free port so it does not collide with another local server; one model is loaded at a time, and the last one used stays running for the next single-item search. Retrieval runs once per comparison so every model judges the same candidates; a digest of each candidate set is logged and checked.
 
+## Remote models
+
+Some institutions do not allow AI models to run on their own computers, so the judging step has to be able to call a model elsewhere (2026-12-04). The tool keeps one slot for that, the `api` profile, built from three environment variables: `FASTSUB_API_ENDPOINT` (an OpenAI-compatible chat-completions URL), `FASTSUB_API_MODEL` (the model to run there) and `FASTSUB_API_KEY` (sent as a bearer token, never written to a run folder). The request is the one the local models get, with the same constrained-output schema, and the answer goes through the same strict validation, so a remote model can suggest only what the candidate list holds.
+
+Item text leaves the computer, so the remote model is never part of "all" or the default and is chosen only by name (`--models api`); setting the variables and naming the model is the switch. The run says where it is sending item text, and `RUN.json` records the endpoint. Thorough search and the vote are unchanged.
+
+Sampling is temperature 0.0, as for the baseline, and no template settings are sent; both are llama-server conventions a hosted service may not share. The slot is untuned: no remote model has been compared with the local three.
+
+Reopen when the hosted service is chosen. A service that does not accept the OpenAI chat request, or rejects `response_format` (`--no-schema` sends without it), needs a second request shape beside `ProfileProvider`. Offering the remote model on the single-item page needs its own wording about where the text goes.
+
 ## Measurement
 
 What a run measures is behavior: how often a model gives a usable answer, how many headings it keeps, how fast it is, how often models agree. Accuracy needs a cataloger. The existing `dc.subject` values in the pilot collection are local keywords (`slave quarters`, `Annapolis, MD`), outside FAST and LCSH, so they cannot serve as ground truth. Whether to measure per-suggestion acceptance or coverage of the whole set is open (ROADMAP.md); they produce different numbers.

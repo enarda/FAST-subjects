@@ -27,7 +27,7 @@ import requests
 from .constants import __version__
 from .engine import mins
 from .index import StaleIndexError
-from .models import PROFILES, parse_overrides
+from .models import API, PROFILES, api_profile, parse_overrides
 from .workspace import Workspace
 
 # ---------------------------------------------------------------------------
@@ -199,9 +199,15 @@ def _choose_models(arg: str | None, yes: bool) -> list[str]:
     keys = list(PROFILES)
     if arg:
         chosen = keys if arg.strip().lower() == "all" else [k.strip() for k in arg.split(",") if k.strip()]
-        bad = [k for k in chosen if k not in PROFILES]
+        bad = [k for k in chosen if k not in PROFILES and k != API]
         if bad:
-            raise Abort(f"Unknown model(s): {', '.join(bad)}. Choose from: {', '.join(keys)}")
+            raise Abort(f"Unknown model(s): {', '.join(bad)}. Choose from: {', '.join(keys)}, {API}")
+        if API in chosen:
+            try:
+                if api_profile() is None:
+                    raise ValueError("The api model needs FASTSUB_API_ENDPOINT and FASTSUB_API_MODEL set.")
+            except ValueError as exc:
+                raise Abort(str(exc)) from None
         return chosen
     if yes or not _interactive():
         return keys
@@ -286,7 +292,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     yes = args.yes
 
     binary = find_llama_server()
-    if not binary:
+    if not binary and args.models != API:
         print(INSTALL_HELP)
         return 1
     _need_setup(ws, args, yes)
@@ -434,7 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("compare", parents=[common], help="run the models on a DRUM collection and compare them")
     c.add_argument("--collection", help="DRUM collection link, ID or handle")
-    c.add_argument("--models", help=f"comma-separated, or 'all' (choices: {', '.join(PROFILES)})")
+    c.add_argument("--models", help=f"comma-separated, or 'all' (choices: {', '.join(PROFILES)}; '{API}' sends to a remote model, see docs/ARCHITECTURE.md)")
     c.add_argument("--refresh", action="store_true", help="download the collection's items again")
     c.add_argument("--gpu-layers", type=int, default=99, help="lower this if a model doesn't fit on the graphics card")
     dev = c.add_argument_group("testing options")

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .constants import (
     CANDIDATE_TOP_N,
@@ -38,7 +39,7 @@ from .constants import (
     __version__,
 )
 from .items import item_to_json
-from .models import PROFILES, ProfileProvider
+from .models import ProfileProvider, get_profile
 from .workspace import Workspace
 
 SINGLE, COLLECTION = "single_item", "collection"
@@ -152,15 +153,20 @@ def _run_models(
     any_candidates = any(c for _, c in batch)
     keys = order_models(models, getattr(pool, "warm", None))
     for n, key in enumerate(keys, 1):
-        profile = PROFILES[key]
+        profile = get_profile(key)
         step = f"[{n}/{len(keys)}] {profile.display}"
         out = run_dir / key
         entry: dict[str, Any] = {"gguf": profile.gguf, "sampling": {**profile.sampling, **overrides},
                                  "chat_template_kwargs": profile.chat_template_kwargs}
+        if profile.remote:
+            entry["endpoint"] = profile.endpoint
         counts: Counter = Counter()
         t0 = time.monotonic()
         try:
-            if any_candidates:
+            if any_candidates and profile.remote:
+                say(f"{step}: sending item text to {urlsplit(profile.endpoint).netloc}")
+                provider = ProfileProvider(profile, constrain=constrain, overrides=overrides)
+            elif any_candidates:
                 cold = pool.warm != key
                 if cold:
                     say(f"{step}: starting the model (the first time, this downloads "

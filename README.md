@@ -18,7 +18,7 @@ Nothing here changes DRUM. The tool reads DRUM's public records, the same ones a
 
 ## Safeguards
 
-- **The AI runs locally.** Item text stays on your computer.
+- **The AI runs locally.** Item text stays on your computer. The one exception is a remote model, which has to be set up and chosen by name (`docs/ARCHITECTURE.md`); a run that uses it says where the text is going.
 - **Suggestions come only from the candidate list.** The model can only choose among the 30 candidates, and its answer is checked word for word. If any part of an answer fails the check, the whole answer is discarded and that model suggests nothing for the item. A blank is the intended failure.
 - **A blank says why.** The model judged that nothing fit; its answer failed the check; no answer came back; or there were no candidates. Only the first is a judgment, and the pages keep them apart.
 - **Retired headings stay out.** The 46,153 headings FAST marks as deleted are never suggested.
