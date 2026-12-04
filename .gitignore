@@ -17,3 +17,6 @@ fast_topical.jsonl
 tfidf_matrix.npz
 vectorizer.pkl
 .DS_Store
+
+# large test fixtures (see docs/ARCHITECTURE.md)
+tests/data/

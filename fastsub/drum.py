@@ -1,17 +1,17 @@
-"""Phase 3 — Load DRUM item and collection metadata for query composition.
+"""DRUM, the University of Maryland's DSpace 7 repository: the one place
+that knows its addresses, its API and its JSON.
 
-Mirrors the DSpace REST shape drum-harvest.py already harvests against:
-item['metadata'] is a dict of field -> [{"value": ..., "language": ..., ...}].
+Reads only, through DRUM's public REST API; nothing is ever written back.
 
-Three-tier query_source, settled against the Archaeology in Annapolis pilot
-(n=99): item_abstract (87.9%), item_description (1.0%), and a third tier for
-items with neither (11.1%). See fast-subject-assistant-todo.md, Phase 3.
+A collection or item is accepted as any of:
+    https://drum.lib.umd.edu/collections/8ba7633f-3468-4118-8467-955ad2faf2db
+    8ba7633f-3468-4118-8467-955ad2faf2db
+    http://hdl.handle.net/1903/10991   (or drum.lib.umd.edu/handle/1903/10991, or 1903/10991)
 
-v0.5.0: the third tier is title_subjects -- the item is searched and judged
-on its title and keywords alone. Through 0.4.0 the owning collection's
-description was substituted as the abstract (collection_description); the
-2026-10-21 runs showed it carrying administrative text (a submission window
-became the heading "December") that the models then cited as item content.
+A harvest writes one JSON file per item, in the shape items.load_item
+reads (uuid + metadata). It goes to a temporary folder renamed into place
+only when complete, so an interrupted fetch never leaves a half-harvest
+that looks finished.
 """
 
 from __future__ import annotations
@@ -19,105 +19,26 @@ from __future__ import annotations
 import html
 import json
 import re
+import shutil
+import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import requests
 
-from .constants import MIN_DESCRIPTION_LEN
+from .items import join_values
 
-# Matches drum-harvest.py's default. Kept local rather than imported since
-# drum-harvest.py is a standalone script, not a package module.
 ENDPOINT = "https://api.drum.lib.umd.edu/server/api"
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _join_values(md: dict, field: str) -> str | None:
-    """Join all values for a metadata field. None if the field is absent
-    or every value is blank."""
-    entries = md.get(field, [])
-    vals = [e["value"] for e in entries if e.get("value", "").strip()]
-    return "; ".join(vals) if vals else None
-
-
-# ---------------------------------------------------------------------------
-# Item loading
-# ---------------------------------------------------------------------------
-
-def load_drum_item(path: str | Path) -> dict:
-    """Load one harvested item JSON and resolve its query_source tier.
-    See item_from_json."""
-    return item_from_json(json.loads(Path(path).read_text(encoding="utf-8")))
-
-
-def item_from_json(item: dict) -> dict:
-    """One DSpace item (uuid + metadata dict) -> the item dict retrieval and
-    prune read, with its query_source tier.
-
-    Tier 1: dc.description.abstract, used directly.
-    Tier 2: dc.description, only if >= MIN_DESCRIPTION_LEN chars (below that
-        it's reliably an administrative note, not content).
-    Tier 3 (neither usable): abstract None, query_source "title_subjects".
-    """
-    md = item["metadata"]
-
-    abstract = _join_values(md, "dc.description.abstract")
-    description = _join_values(md, "dc.description")
-
-    if abstract:
-        source, text = "item_abstract", abstract
-    elif description and len(description) >= MIN_DESCRIPTION_LEN:
-        source, text = "item_description", description
-    else:
-        source, text = "title_subjects", None
-
-    return {
-        "uuid": item["uuid"],
-        "title": _join_values(md, "dc.title"),
-        "subjects": [
-            e["value"] for e in md.get("dc.subject", []) if e.get("value", "").strip()
-        ],
-        "abstract": text,
-        "query_source": source,
-    }
-
-
-# v0.7.0: text a person typed or pasted into the single-item form, rather
-# than a field read from a DRUM record. It may be an abstract or the
-# person's own description; the form does not ask which.
-ENTERED_TEXT = "entered_text"
-
-
-def item_from_form(uuid: str, title: str | None, text: str | None,
-                   subjects: list[str], query_source: str | None = None) -> dict:
-    """The single-item form's fields -> the same item dict item_from_json
-    returns. query_source: ENTERED_TEXT when there is text, title_subjects
-    when there is none; a caller that knows the text is a DRUM record's
-    unedited field passes that record's tier instead."""
-    text = (text or "").strip() or None
-    return {
-        "uuid": uuid,
-        "title": (title or "").strip() or None,
-        "subjects": [s.strip() for s in subjects if s and s.strip()],
-        "abstract": text,
-        "query_source": (query_source or ENTERED_TEXT) if text else "title_subjects",
-    }
-
-
-# ---------------------------------------------------------------------------
-# Collection loading
-# ---------------------------------------------------------------------------
+ITEM_PAGE = "https://drum.lib.umd.edu/items/{uuid}"
 
 _TAG = re.compile(r"<[^>]+>")
 
 
 def _plain_text(value: str | None) -> str | None:
     """Collection descriptions are entered through DSpace's rich-text
-    editor, so they arrive as HTML ("<p><a href=...>"). Tags would become
-    query tokens ("href", "http", "www"); strip them, decode entities,
-    collapse whitespace."""
+    editor, so they arrive as HTML ("<p><a href=...>"). Strip the tags,
+    decode entities, collapse whitespace."""
     if not value:
         return None
     text = " ".join(html.unescape(_TAG.sub(" ", value)).split())
@@ -127,26 +48,163 @@ def _plain_text(value: str | None) -> str | None:
 def collection_from_json(obj: dict) -> dict:
     """DSpace collection JSON -> {id, name, description, handle}.
 
-    Description: dc.description.abstract first, then dc.description. The
-    pilot collection (Archaeology in Annapolis, 1903/10991) has only
-    dc.description, as HTML; the abstract-only read this replaced would
-    have returned None there, leaving every tier-3 item with no text. The
-    Phase 4 test never saw it because its collection text was copied from
-    the public page by hand."""
+    Description: dc.description.abstract first, then dc.description (the
+    Archaeology in Annapolis collection, 1903/10991, has only
+    dc.description, as HTML)."""
     md = obj["metadata"]
-    raw = _join_values(md, "dc.description.abstract") or _join_values(md, "dc.description")
+    raw = join_values(md, "dc.description.abstract") or join_values(md, "dc.description")
     return {
         "id": obj["uuid"],
-        "name": _join_values(md, "dc.title") or obj.get("name"),
+        "name": join_values(md, "dc.title") or obj.get("name"),
         "description": _plain_text(raw),
         "handle": obj.get("handle"),
     }
 
 
-def load_drum_collection(collection_id: str, endpoint: str = ENDPOINT) -> dict:
-    """Fetch a collection's title/description once. Cache the result at the
-    call site — this is not meant to be called per item."""
-    resp = requests.get(f"{endpoint}/core/collections/{collection_id}", timeout=30)
-    resp.raise_for_status()
-    return collection_from_json(resp.json())
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+_HANDLE = re.compile(r"(?:^|[/:])(\d{4,5}/\d+)\b")
+PAGE_SIZE = 100
+POLITE_DELAY_S = 0.5
 
+
+class CollectionRefError(ValueError):
+    pass
+
+
+def parse_collection_ref(text: str) -> tuple[str, str]:
+    """-> ("uuid", value) or ("handle", "1903/10991"). Raises
+    CollectionRefError with a readable message otherwise."""
+    text = (text or "").strip()
+    m = _UUID.search(text)
+    if m:
+        return "uuid", m.group(0).lower()
+    m = _HANDLE.search(text)
+    if m:
+        return "handle", m.group(1)
+    raise CollectionRefError(
+        "That doesn't look like a DRUM collection link. Open the collection in "
+        "DRUM and copy the address from the browser, e.g. "
+        "https://drum.lib.umd.edu/collections/8ba7633f-3468-4118-8467-955ad2faf2db"
+    )
+
+
+def resolve_collection(ref: str, endpoint: str = ENDPOINT, session=requests) -> dict:
+    """Pasted link -> {id, name, description, handle}. Handles go through
+    DSpace's /pid/find; anything that resolves to a non-collection (an item
+    or community link) is refused with a message saying so."""
+    kind, value = parse_collection_ref(ref)
+    if kind == "uuid":
+        resp = session.get(f"{endpoint}/core/collections/{value}", timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM has no collection with ID {value}. "
+                                     "Check that the link is to a collection, not an item.")
+    else:
+        resp = session.get(f"{endpoint}/pid/find", params={"id": f"hdl:{value}"}, timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM doesn't recognise the handle {value}.")
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("type") != "collection":
+        raise CollectionRefError(
+            f"That link points to a DRUM {obj.get('type', 'object')}, not a collection. "
+            "Paste the link of the collection that contains it.")
+    return collection_from_json(obj)
+
+
+def parse_item_ref(text: str) -> tuple[str, str]:
+    """An item link, UUID or handle -> ("uuid" | "handle", value)."""
+    try:
+        return parse_collection_ref(text)
+    except CollectionRefError:
+        raise CollectionRefError(
+            "That doesn't look like a DRUM item link. Open the item in DRUM and copy the "
+            "address from the browser, e.g. https://drum.lib.umd.edu/items/<item ID>, "
+            "or paste its hdl.handle.net link.") from None
+
+
+def resolve_item(ref: str, endpoint: str = ENDPOINT, session=requests) -> dict:
+    """Pasted item link -> the item's DSpace JSON (uuid + metadata), the shape
+    items.item_from_json reads. Handles go through /pid/find, as for
+    collections."""
+    kind, value = parse_item_ref(ref)
+    if kind == "uuid":
+        resp = session.get(f"{endpoint}/core/items/{value}", timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM has no item with ID {value}. "
+                                     "Check that the link is to an item, not a collection.")
+    else:
+        resp = session.get(f"{endpoint}/pid/find", params={"id": f"hdl:{value}"}, timeout=30)
+        if resp.status_code == 404:
+            raise CollectionRefError(f"DRUM doesn't recognise the handle {value}.")
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("type") != "item":
+        raise CollectionRefError(
+            f"That link points to a DRUM {obj.get('type', 'object')}, not an item. "
+            "To run a whole collection, use the Whole collection tab.")
+    return obj
+
+
+def harvest_collection(
+    collection: dict,
+    dest: Path,
+    endpoint: str = ENDPOINT,
+    session=requests,
+    progress: Callable[[int, int], None] | None = None,
+    delay: float = POLITE_DELAY_S,
+) -> int:
+    """Write collection.json, HARVEST.json and items/<uuid>.json under
+    dest. Returns the number of items."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".partial")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    (tmp / "items").mkdir(parents=True)
+
+    page, count, total = 0, 0, None
+    while True:
+        resp = session.get(
+            f"{endpoint}/discover/search/objects",
+            params={"scope": collection["id"], "dsoType": "ITEM", "page": page, "size": PAGE_SIZE},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        result = resp.json()["_embedded"]["searchResult"]
+        objects = result.get("_embedded", {}).get("objects", [])
+        total = result["page"]["totalElements"]
+        for o in objects:
+            item = o["_embedded"]["indexableObject"]
+            (tmp / "items" / f"{item['uuid']}.json").write_text(
+                json.dumps(item, ensure_ascii=False, indent=1), encoding="utf-8")
+            count += 1
+        if progress:
+            progress(count, total)
+        page += 1
+        if not objects or page >= result["page"]["totalPages"]:
+            break
+        time.sleep(delay)
+
+    (tmp / "collection.json").write_text(json.dumps(collection, ensure_ascii=False, indent=2), encoding="utf-8")
+    (tmp / "HARVEST.json").write_text(json.dumps({
+        "collection_id": collection["id"],
+        "handle": collection.get("handle"),
+        "endpoint": endpoint,
+        "items": count,
+        "reported_total": total,
+        "harvested_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }, indent=2), encoding="utf-8")
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    tmp.rename(dest)
+    return count
+
+
+def cached_harvest(dest: Path) -> dict | None:
+    """HARVEST.json of a completed earlier fetch, or None."""
+    f = dest / "HARVEST.json"
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+
+
+def item_paths(dest: Path) -> list[Path]:
+    return sorted((dest / "items").glob("*.json"))

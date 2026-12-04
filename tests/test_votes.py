@@ -2,7 +2,7 @@
 item; then a heading needs 2+ votes. Empty answers count as judgments;
 rejected and error do not."""
 
-from fastsub.prune_compare import suggested, vote_summary
+from fastsub.runs import suggested, vote_summary
 
 
 def r(status, *inc, iid="x"):

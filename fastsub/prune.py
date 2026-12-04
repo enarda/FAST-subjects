@@ -1,18 +1,13 @@
-"""Phase 5 — Prune.
+"""Judging: each model picks, from the item's candidates, the headings that
+name what the item is about.
 
-Context resolution (broader -> base_label join -> related -> none), a
-positive-inclusion prompt over the exact candidate set, and a provider
-abstraction over local models (Ministral 8B baseline; Qwen3.5-4B and
-Gemma 4 E4B under test -- see providers.py). See
-fast-subject-assistant-todo.md, Phase 5.
-
-The base_label join implemented here is the fallback confirmed against the
-real 486,765-record vocabulary: of 234,241 active subdivided candidates
-with no broader term of their own, 211,281 (90.2%) resolve to a broader
-term through their base_label's standalone record. Direct broader-term
-coverage across the whole active vocabulary is 33.5%; this join brings it
-to 81.4%. The remaining 18.6% falls through to `related`, then to
-label-only judgment -- in that order, per the todo's contingency.
+A candidate's line in the prompt carries one context term, resolved in
+order: its own broader term, the broader term of its base label's
+standalone record, a related term, or none. The prompt asks a positive
+question over the exact candidate set. The answer must be a JSON list of
+{label, rationale} whose labels are candidates, word for word; an answer
+that fails any check is rejected whole and keeps nothing. Strictness fails
+closed. DECISIONS.md#context-resolution, DECISIONS.md#strict-validation
 """
 
 from __future__ import annotations
@@ -26,14 +21,7 @@ from typing import Any, Callable, Protocol
 
 import requests
 
-from .constants import (
-    PRUNE_LOCAL_ENDPOINT,
-    PRUNE_MODEL,
-    PRUNE_PROVIDER,
-    PRUNE_TEMPERATURE,
-    PRUNE_TIMEOUT_SECONDS,
-)
-from .providers import PROFILES, ProfileProvider
+from .models import ProfileProvider, get_profile
 from .retrieve import FastCandidate
 
 log = logging.getLogger(__name__)
@@ -46,9 +34,8 @@ log = logging.getLogger(__name__)
 def build_base_label_index(terms: list[dict]) -> dict[str, list[dict]]:
     """label -> active standalone term records (no subdivisions of their
     own) sharing that label. Built once per batch from the same slim
-    metadata list the index carries (indexing.slim_term_record output),
-    not recomputed per candidate -- same pattern as
-    indexing.build_replaced_by_map."""
+    metadata list the index carries (index.slim_term_record output),
+    not recomputed per candidate."""
     index: dict[str, list[dict]] = {}
     for t in terms:
         if t.get("status") == "active" and not t.get("subdivisions"):
@@ -105,7 +92,7 @@ _CONTEXT_LABELS = {
 
 def _format_context(ctx: ResolvedContext) -> str:
     if ctx.source == "none":
-        return "(no broader term)"   # v0.5.0: was a 10-word line repeated on most rows
+        return "(no broader term)"
     names = ", ".join(t["label"] for t in ctx.terms)
     return f"{_CONTEXT_LABELS[ctx.source]}: {names}"
 
@@ -114,14 +101,9 @@ def _format_context(ctx: ResolvedContext) -> str:
 # Prompt construction -- positive inclusion framing
 # ---------------------------------------------------------------------------
 
-# v0.5.0 prompt, drafted for 4-8B models (2026-11-18). Item first,
-# candidates second, task last: small models weight what they read most
-# recently. Short sentences, positive instructions only. The 0.4.0 prompt
-# carried exclusion wording ("lexically close", "do not list exclusions")
-# that the 2026-10-21 runs echoed back as rejection rationales inside the
-# kept list; nothing here names a reason to leave a heading out. No FAST
-# background sentence and no query_source label: the model needs neither,
-# and query_source stays in the run data as the reviewer's confidence flag.
+# Item first, candidates second, task last: small models weight what they
+# read most recently. Short sentences, positive instructions only; nothing
+# names a reason to leave a heading out. DECISIONS.md#prompt
 _TASK = (
     "TASK",
     "Choose the headings that name what this item is about.",
@@ -170,44 +152,15 @@ class PruneProvider(Protocol):
     A provider may additionally implement
     complete_for_labels(prompt, labels) -> str. When present, prune_item()
     calls it instead, passing the exact candidate label list so the
-    provider can constrain decoding to those labels (providers.ProfileProvider
-    does). Providers without it (LocalMinistralProvider, ManualProvider)
-    behave exactly as before."""
+    provider can constrain decoding to those labels (models.ProfileProvider
+    does). A provider without it (ManualProvider) is sent the prompt alone."""
     def complete(self, prompt: str) -> str: ...
 
 
 @dataclass
-class LocalMinistralProvider:
-    """Legacy: OpenAI-chat-compatible local endpoint, unconstrained output,
-    no model profile. Kept so existing callers and tests are undisturbed.
-    For the model comparison use the "ministral-3-8b" profile instead -- it
-    runs the same model with schema-constrained decoding, which is the
-    like-for-like baseline against qwen3.5-4b and gemma-4-e4b."""
-    endpoint: str = PRUNE_LOCAL_ENDPOINT
-    model: str = PRUNE_MODEL
-    temperature: float = PRUNE_TEMPERATURE
-    timeout: float = PRUNE_TIMEOUT_SECONDS
-
-    def complete(self, prompt: str) -> str:
-        resp = requests.post(
-            self.endpoint,
-            json={
-                "model": self.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": self.temperature,
-            },
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"]
-
-
-@dataclass
 class ManualProvider:
-    """Returns a pre-written response instead of calling anything. Not part
-    of get_provider() dispatch -- it takes a required constructor arg
-    (the response), unlike the zero-arg providers get_provider() builds.
-    Meant for exactly one thing: running a real, hand-composed completion
+    """Returns a pre-written response instead of calling anything. Meant
+    for exactly one thing: running a real, hand-composed completion
     (from a person, or from an LLM reasoning over the prompt in a chat
     interface rather than through an API call) through the same
     prompt-building and strict-validation path a live provider would use --
@@ -218,21 +171,10 @@ class ManualProvider:
         return self.response
 
 
-def get_provider(name: str = PRUNE_PROVIDER, **kwargs: Any) -> PruneProvider:
-    """name is "local_ministral" (legacy), a key of providers.PROFILES
-    ("ministral-3-8b" | "qwen3.5-4b" | "gemma-4-e4b"), or "api" (reserved).
-    kwargs go to ProfileProvider (endpoint, constrain, overrides, ...)."""
-    if name == "local_ministral":
-        return LocalMinistralProvider()
-    if name in PROFILES:
-        return ProfileProvider(PROFILES[name], **kwargs)
-    if name == "api":
-        raise NotImplementedError(
-            "the 'api' provider flag is reserved (todo Phase 5: 'add "
-            "provider flag but do not tune against an API yet') -- not "
-            "implemented, models stay local for now"
-        )
-    raise ValueError(f"unknown prune provider: {name!r}")
+def get_provider(name: str, **kwargs: Any) -> PruneProvider:
+    """The provider for a key of models.PROFILES or "api"; kwargs go to
+    ProfileProvider (endpoint, constrain, overrides, ...)."""
+    return ProfileProvider(get_profile(name), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -276,8 +218,10 @@ def _parse_llm_output(raw: str, valid_labels: set[str]) -> list[dict] | None:
     return out
 
 
-# Phrases with which a rationale argues against the heading it is attached
-# to. Checked against all 813 kept answers of the 2026-10-21 runs: 35
+# A patch over model behavior, kept until the prompt or the models make it
+# unneeded (DECISIONS.md#self-rejection). Phrases with which a rationale
+# argues against the heading it is attached to. Checked against all 813
+# kept answers of the 2026-10-21 runs: 35
 # answers matched (Qwen3.5 4B 27, Ministral 3 8B 6, Gemma 4 E4B 2) and every
 # match read as a self-rejection. Phrases that also occur in legitimate
 # rationales ("does not mention ... explicitly", "unrelated to") are left
@@ -333,9 +277,7 @@ def write_candidate_sets(
 
 @dataclass(frozen=True)
 class PruneResult:
-    """One surviving candidate after pruning, carrying exactly what Phase
-    6's CSV schema needs per row beyond item_id/vocab/decision (those are
-    added at the CSV-writing stage, not here)."""
+    """One candidate a model kept, with its scores and the model's reason."""
     label: str
     uri: str
     facet: str
@@ -438,22 +380,18 @@ def prune_batch(
     items_and_candidates: list[tuple[dict, list[FastCandidate]]],
     terms: list[dict],
     output_dir: str | Path,
-    provider_name: str = PRUNE_PROVIDER,
     *,
-    provider: PruneProvider | None = None,
+    provider: PruneProvider,
     run_log: str | Path | None = None,
     progress: Callable[[int, int, PruneOutcome], None] | None = None,
 ) -> dict[str, list[PruneResult]]:
-    """Full Phase 5 path for a batch: persist candidate sets, then prune
-    each item against the chosen provider.
+    """A batch through one model: write the candidate sets, then judge each
+    item.
 
-    provider   -- a ready-made instance; overrides provider_name (use this
-                  to pass endpoint / constrain / sampling overrides)
     run_log    -- JSONL path; one record per item with status, included
                   labels, raw completion, candidate digest, query_source
-                  (v0.5.0: the text tier the run actually used) and provider
-                  stats (latency, tokens, finish_reason). This is what
-                  prune_compare reads.
+                  (the text tier the search used) and provider stats
+                  (latency, tokens, finish_reason). This is what runs reads.
     progress   -- called after each item as progress(done, total, outcome);
                   the CLI uses it for the running count."""
     output_dir = Path(output_dir)
@@ -465,7 +403,6 @@ def prune_batch(
     )
 
     base_label_index = build_base_label_index(terms)
-    provider = provider or get_provider(provider_name)
     provider_id = getattr(provider, "name", type(provider).__name__)
 
     results: dict[str, list[PruneResult]] = {}

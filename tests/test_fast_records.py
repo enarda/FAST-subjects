@@ -1,4 +1,4 @@
-"""Phase 1 (Normalize) tests.
+"""Reading FAST records: MARCXML -> normalized records.
 
 Unit tests build minimal MARCXML fixtures mirroring the exact real-record
 shapes found in FASTTopical.marcxml (quoted in comments) so they run
@@ -7,21 +7,20 @@ the real file and is skipped when it isn't present -- it's the test that
 actually matters (20/20 sample records byte-for-byte, run against the
 full 486,765-record file), but it can't ship as a normal always-on test.
 
-Repository note: the integration test's skipif also covers a missing
-fast_topical_sample.jsonl (the project copy checked only the MARCXML).
+The source file and the sample are not in the repository. The integration
+test looks for them in $FASTSUB_TEST_DATA (default tests/data).
 """
 
 from __future__ import annotations
 
-import sys
+import os
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo root -> fastsub
 
 import pytest
 from lxml import etree
 
-from fastsub.parsing import (
+from fastsub.fast_records import (
     RECORD_TAG,
     _join_name_parts,
     _leader_status,
@@ -30,8 +29,9 @@ from fastsub.parsing import (
 )
 
 NS = {"mx": "http://www.loc.gov/MARC21/slim"}
-REAL_MARCXML = Path("/home/claude/data/FASTTopical.marcxml")
-REAL_SAMPLE_JSONL = Path("/home/claude/fast_topical_sample.jsonl")
+DATA = Path(os.environ.get("FASTSUB_TEST_DATA", Path(__file__).parent / "data"))
+REAL_MARCXML = DATA / "FASTTopical.marcxml"
+REAL_SAMPLE_JSONL = DATA / "fast_topical_sample.jsonl"
 
 
 def _record(inner: str):

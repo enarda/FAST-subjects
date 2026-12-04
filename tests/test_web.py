@@ -16,16 +16,14 @@ import json
 import sys
 import threading
 import time
-from pathlib import Path
 from urllib.parse import quote, unquote, urlencode
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 import requests
 
-from fastsub.drum import ENTERED_TEXT, item_from_form
-from fastsub.server import ModelPool, find_llama_server
+from fastsub.items import ENTERED_TEXT, item_from_form
+from fastsub.models import ModelPool, find_llama_server
 from fastsub.engine import SearchIndex, order_models
 from fastsub.web import App, item_from_post, make_server, split_keywords
 from fastsub.workspace import Workspace
@@ -170,8 +168,8 @@ def test_form_says_what_to_do_with_the_browser_draft(site):
 def test_quick_search_writes_a_run_and_keeps_the_model_running(site):
     app, c = site
     name, page = c.suggest({**FORM, "mode": "quick", "model": "qwen3.5-4b"})
-    assert "1 suggested heading" in page            # the MARC lines are drawn by the page's script
-    assert 'data-tag="650"' in page and "fits the item" in page
+    assert "1 suggested heading" in page            # MARC lines ride on each row; the script joins the checked ones
+    assert 'data-marc="650 #7 $a ' in page and "fits the item" in page
     assert "title, keywords and the entered text" in page
     d, run = _run(app, name)
     assert run["mode"] == "single_item" and run["item"]["kind"] == "form"

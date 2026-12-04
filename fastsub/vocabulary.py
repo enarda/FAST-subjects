@@ -1,9 +1,10 @@
-"""One-time vocabulary setup: get the FAST Topical file, normalize it
-(Phase 1), build and save the TF-IDF index (Phase 2).
+"""Setting up the vocabulary once: get the FAST Topical file, normalize it
+(fast_records), and build and save the TF-IDF index (index).
 
-The download comes from OCLC's published location. Everything about where
-the vocabulary came from is written to vocabulary/SOURCE.json so a later
-reader can tell which FAST release an index was built from.
+The download comes from OCLC's published location. Where the vocabulary
+came from is written to vocabulary/SOURCE.json, so a later reader can tell
+which FAST release an index was built from. FAST is OCLC's, released under
+the Open Data Commons Attribution License (ODC-By).
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ from typing import Callable
 
 import requests
 
-from .indexing import build_tfidf_index, load_normalized_jsonl, save_index
-from .parsing import normalize
+from .fast_records import normalize
+from .index import build_tfidf_index, load_normalized_jsonl, save_index
 from .workspace import Workspace
 
 # https://www.oclc.org/research/areas/data-science/fast/download.html

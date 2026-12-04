@@ -63,12 +63,12 @@ from pathlib import Path
 from lxml import etree
 from sklearn.feature_extraction.text import strip_accents_unicode
 
-from .compare_dense import resolve_run_dir
-from .constants import CANDIDATE_TOP_N, MAX_PER_BASE_LABEL, __version__
-from .drum import load_drum_item
-from .harvest import ITEM_PAGE, item_paths
-from .indexing import _STOP_WORDS, _TFIDF_PARAMS, StaleIndexError, load_index
-from .retrieve import RETRIEVAL_POOL_N, cap_per_base_label, compose_query, rerank_by_usage, search_tfidf
+from .constants import CANDIDATE_TOP_N, MAX_PER_BASE_LABEL, RETRIEVAL_POOL_N, __version__
+from .drum import ITEM_PAGE, item_paths
+from .index import _STOP_WORDS, _TFIDF_PARAMS, StaleIndexError, load_index
+from .items import load_item
+from .retrieve import cap_per_base_label, compose_query, rerank_by_usage, search_tfidf
+from .runs import resolve_run_dir
 from .workspace import Workspace
 
 TOKEN = re.compile(_TFIDF_PARAMS["token_pattern"])
@@ -378,7 +378,7 @@ def run(run_dirs: list[Path], ws: Workspace, geo_file: Path, out: Path | None = 
             sys.exit(f"No item records for {rd.name} in {ws.collection_dir(cid)}.")
         say(f"{rd.name}: {len(paths)} items")
         for p in paths:
-            r = audit_item(load_drum_item(p), vectorizer, matrix, terms, geo)
+            r = audit_item(load_item(p), vectorizer, matrix, terms, geo)
             r["collection"] = rd.name
             recs.append(r)
     out = out or ws.home / "pool-audit" / datetime.now().strftime("%Y-%m-%d %H%M")

@@ -1,14 +1,12 @@
-"""Phase 1 — Normalize FASTTopical.marcxml into JSONL.
+"""Read FASTTopical.marcxml into one normalized record per heading (JSONL).
 
-Streaming iterparse: subtree cleared after each record, so memory stays
-flat regardless of file size (899MB uncompressed here).
+Streaming iterparse: each record's subtree is cleared once read, so memory
+stays flat however large the file (about 900 MB uncompressed).
 
-Reimplemented directly against the real file (OCLC, 2024-10-09 dump,
-486,765 records, ODC-By licensed) rather than carried over from a prior
-build. Several details below were only discoverable by looking at real
-records, and diverge from what the design notes assumed going in — see
-the module-level flags at the bottom of normalize(), and
-fast-subject-assistant-todo.md's Phase 1 section for the writeup.
+Written against the real file (OCLC, 2024-10-09 release, 486,765 records,
+ODC-By). Several details below were found only by reading real records and
+differ from what the design notes assumed; each is noted where it is
+handled, and docs/DECISIONS.md#reading-fast-records gathers them.
 """
 
 from __future__ import annotations
@@ -333,8 +331,8 @@ def normalize(source_path: str | Path, output_path: str | Path, verbose: bool = 
 
             # All records (active + deleted) go into the with/without
             # buckets -- their sums equal headings.simple/subdivided
-            # exactly. Only "active_records_with_no_broader" (the Phase 0
-            # summary line, not a bucket pair) is active-gated. A first
+            # exactly. Only "active_records_with_no_broader" (the vocabulary
+            # survey's summary line, not a bucket pair) is active-gated. A first
             # pass gated everything on status=="active", which silently
             # dropped every deleted record from these counts -- caught by
             # the bucket sums not matching headings totals, not by

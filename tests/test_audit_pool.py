@@ -14,7 +14,7 @@ import zipfile
 import pytest
 
 from fastsub import audit_pool as ap
-from fastsub.indexing import build_tfidf_index, save_index
+from fastsub.index import build_tfidf_index, save_index
 from fastsub.workspace import Workspace
 
 GEO_XML = """<?xml version="1.0" encoding="UTF-8"?>

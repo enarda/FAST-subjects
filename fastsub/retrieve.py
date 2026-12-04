@@ -1,21 +1,12 @@
-"""Phase 4 — Retrieve.
+"""Retrieval: the candidate headings for one item.
 
-compose_query -> search_tfidf -> usage-weighted rerank -> per-base_label cap
--> top-N candidates.
+    compose_query -> search_tfidf -> rerank_by_usage
+        -> (fuse_rrf with meaning search, when there is a dense index)
+        -> lift_plain_headings and cap_per_base_label -> top CANDIDATE_TOP_N
 
-search_tfidf was lifted from lcgft.retrieval (MIT, same author) so this
-package has no external dependency. It carries the lexical_score <= 0 hard
-gate and the facet-filter hook (dead path in v1, left wired). See
-search_tfidf's docstring for what changed in the lift, and
-fast-subject-assistant-todo.md, Phase 4.
-
-v0.4.0: cap_per_base_label() added between rerank and truncation
-(phase4-retrieval-revisions.md, R3).
-
-v0.6.0: a second source. When a DenseIndex is passed, its top DENSE_POOL_N
-(sentence-embedding search, fastsub.dense) are fused with the reranked
-TF-IDF pool by reciprocal rank fusion (fuse_rrf) before the lift and cap.
-One entry point, one pool; without a DenseIndex the path is as before.
+One entry point, retrieve_for_item, and one pool. Usage can only raise a
+heading lexical search already found: search_tfidf never returns a score of
+0 or less, and the rerank multiplies by a factor of at least 1.
 """
 
 from __future__ import annotations
@@ -35,29 +26,13 @@ from .constants import (
     MAX_PER_BASE_LABEL,
     QUERY_WEIGHTS,
     RERANK_BETA,
+    RETRIEVAL_POOL_N,
     RRF_K,
 )
-
-# How many candidates to pull from search_tfidf before reranking. Must be
-# larger than CANDIDATE_TOP_N: the usage rerank is a monotonic >=1x boost
-# (never demotes), so a lower-lexical/high-usage term outside a top-30
-# lexical cut could belong in the final top-30 after rerank. Retrieving a
-# wider pool first, then reranking, then truncating avoids that cutoff
-# artifact. 100 is a generous multiple of 30 for a corpus this small; revisit
-# if the real FAST index (Phase 2) makes this a latency concern. Since
-# v0.4.0 the pool also backfills slots freed by the per-base_label cap.
-RETRIEVAL_POOL_N = 100
-
 
 # ---------------------------------------------------------------------------
 # Lexical search
 # ---------------------------------------------------------------------------
-
-def _facet_matches(term: dict, facet_filter: list[str] | None) -> bool:
-    if not facet_filter:
-        return True
-    return term.get("facet") in facet_filter
-
 
 def search_tfidf(
     query: str,
@@ -65,24 +40,10 @@ def search_tfidf(
     tfidf_matrix: sparse.spmatrix,
     terms: list[dict],
     top_n: int = 15,
-    facet_filter: list[str] | None = None,
 ) -> list[tuple[dict, float]]:
     """Cosine-similarity search over the TF-IDF index. Returns up to top_n
     (term, lexical_score) pairs, best first. Terms scoring <= 0 are never
-    returned: that is the hard gate the usage rerank relies on.
-
-    Lifted from lcgft.retrieval.search_tfidf + _filter_and_rank. Two
-    changes, both deliberate:
-      - `discipline_filter` (matched term["disciplines"], a key FAST terms
-        never carry, so any non-empty filter returned nothing) became
-        `facet_filter`, matched against term["facet"], which FAST terms do
-        carry. The todo's "facet filter left wired as a dead path" hook is
-        now functional if ever switched on; with the default None the
-        behavior is identical to before.
-      - `include_deprecated` and its is_deprecated() check were dropped.
-        LCGFT's default (True) made it a no-op here, and FAST deleted
-        records never enter the index (excluded at build time).
-    """
+    returned: that is the gate the usage rerank relies on."""
     query_vec = vectorizer.transform([query])
     scores = cosine_similarity(query_vec, tfidf_matrix).flatten()
     ranked = np.argsort(scores)[::-1]
@@ -92,10 +53,7 @@ def search_tfidf(
         score = float(scores[idx])
         if score <= 0:
             continue
-        term = terms[int(idx)]
-        if not _facet_matches(term, facet_filter):
-            continue
-        hits.append((term, score))
+        hits.append((terms[int(idx)], score))
         if len(hits) >= top_n:
             break
     return hits
@@ -125,19 +83,11 @@ def rerank_by_usage(
 ) -> list[tuple[dict, float, float]]:
     """final = lexical * (1 + beta * log1p(usage_wc)).
 
-    Monotonic, non-decreasing in usage_wc — usage can only boost a term
-    already surfaced by lexical match, never introduce one lexical match
-    didn't find and never demote one below a lower-usage competitor with
-    higher lexical score by more than the boost allows.
-
-    hits are expected to already satisfy lexical_score > 0 (search_tfidf's
-    _filter_and_rank drops score <= 0 before this ever runs). The assert is
-    a defensive check on that invariant, not new filtering logic — the hard
-    gate itself lives upstream in search_tfidf().
-    """
+    Non-decreasing in usage_wc: usage can only boost a term lexical search
+    already found (search_tfidf returns no score <= 0), never bring in one it
+    did not."""
     reranked: list[tuple[dict, float, float]] = []
     for term, lexical_score in hits:
-        assert lexical_score > 0, "hard gate violated upstream in search_tfidf"
         usage_wc = term.get("usage_wc", 0) or 0
         final_score = lexical_score * (1 + beta * math.log1p(usage_wc))
         reranked.append((term, lexical_score, final_score))
@@ -158,13 +108,10 @@ def lift_plain_headings(reranked: list[tuple[dict, float, float]]) -> list[tuple
     base label itself, no subdivisions) up to its group's best position.
 
     Subdivided records carry base_label x2 in their TF-IDF documents
-    (compose_text), so `X--Y` routinely outscores `X`; the cap then kept
-    three subdivisions and dropped `X`. On the 2026-10-21 items this removed
-    312 plain headings in 187 of 281 items, among them `Dung beetles` at rank
-    4 for "Dung Beetles and Microbial Decomposition" and `Human trafficking`
-    at rank 9 for "Human Trafficking" (pool audit, 2026-11-18). The plain
-    heading now rides with its best subdivision. Other rows keep their order;
-    rank order is no longer strictly score order for a lifted row.
+    (compose_text), so `X--Y` routinely outscores `X`, and without the lift
+    the cap kept three subdivisions and dropped `X`. The plain heading rides
+    with its best subdivision. Other rows keep their order; a lifted row is
+    out of strict score order. DECISIONS.md#plain-heading-lift
     """
     first: dict[str, int] = {}
     plain: dict[str, int] = {}
@@ -275,16 +222,14 @@ def fuse_rrf(
 
 @dataclass(frozen=True)
 class FastCandidate:
-    """One suggested FAST heading for a DRUM item, carrying enough context
-    for both Phase 5 pruning and Phase 6 CSV output.
+    """One candidate heading for an item, with what judging and the pages
+    need: scores, the record's relations for the prompt's context line, and
+    which search found it.
 
-    fast_id/base_label/subdivisions/related were added when Phase 5 was
-    built: the docstring above already claimed this dataclass carried
-    "enough context for Phase 5 pruning," but the constructor below was
-    dropping exactly the fields the base_label-join contingency needs
-    (base_label to do the join, related for the fallback tier after that).
-    slim_term_record() already produces all four; retrieve_for_item() just
-    wasn't passing them through. Caught building prune.py, not by inspection."""
+    sources: which search(es) found it and at what rank, e.g.
+    {"tfidf": 4, "dense": 12, "dense_score": 0.61}. With fusion,
+    final_score is the fused score and lexical_score is 0.0 for a heading
+    only meaning search found."""
     label: str
     uri: str
     facet: str
@@ -296,10 +241,6 @@ class FastCandidate:
     base_label: str = ""
     subdivisions: list[str] = field(default_factory=list)
     related: list[dict] = field(default_factory=list)
-    # 0.6.0: which source(s) found it and at what rank, e.g.
-    # {"tfidf": 4, "dense": 12, "dense_score": 0.61}. With fusion,
-    # final_score is the fused score and lexical_score is 0.0 for a heading
-    # only dense search found.
     sources: dict = field(default_factory=dict)
 
 
@@ -329,7 +270,6 @@ def retrieve_for_item(
         tfidf_matrix,
         terms,
         top_n=pool_n,
-        facet_filter=None,  # dead path in v1, left wired
     ) if query.strip() else []
     reranked = rerank_by_usage(hits, beta=beta)
     if dense is not None:

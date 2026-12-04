@@ -16,7 +16,8 @@ import numpy as np
 import pytest
 
 from fastsub import compare_dense as cd
-from fastsub.indexing import build_tfidf_index, save_index
+from fastsub.dense import embed_text
+from fastsub.index import build_tfidf_index, save_index
 from fastsub.workspace import Workspace
 
 DIM = 16
@@ -38,11 +39,11 @@ TERM = {"label": "Excavations (Archaeology)", "variants": ["Archaeological excav
 
 
 def test_embed_text_modes():
-    assert cd.embed_text(TERM, "label") == "Excavations (Archaeology). Also known as: Archaeological excavations"
-    assert cd.embed_text(TERM, "context").endswith(". Broader: Archaeology")
-    assert cd.embed_text({"label": "Bees"}, "context") == "Bees"
+    assert embed_text(TERM, "label") == "Excavations (Archaeology). Also known as: Archaeological excavations"
+    assert embed_text(TERM, "context").endswith(". Broader: Archaeology")
+    assert embed_text({"label": "Bees"}, "context") == "Bees"
     with pytest.raises(ValueError):
-        cd.embed_text(TERM, "scope")
+        embed_text(TERM, "scope")
 
 
 def test_query_text_once_each_and_skips_missing():

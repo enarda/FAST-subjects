@@ -1,4 +1,5 @@
-"""The run engine: items through retrieval and each model's prune, into a run folder.
+"""The run engine: items through retrieval and each model's judgment, into a
+run folder.
 
 Two entry points, one loop:
 
@@ -6,20 +7,11 @@ Two entry points, one loop:
     run_collection(...)  a harvested DRUM collection (`fastsub compare` and the
                          page's Whole collection tab)
 
-Both retrieve with SearchIndex.candidates (retrieve_for_item), then run each
-chosen model over the same candidate lists with prune_batch (_run_models),
-and write the same run-folder layout:
+Both retrieve with SearchIndex.candidates, run each chosen model over the
+same candidate lists with prune_batch (_run_models), and write the run
+folder layout runs.py describes, so every reader reads either kind.
 
-    runs/<stamp> <title or collection>/
-      RUN.json                      mode, provenance, retrieval, per-model status
-      items/<id>.json               single_item only: the submitted item in DSpace
-                                    shape, so report_html reads it like a harvested record
-      <profile>/runlog.jsonl, candidate_sets.jsonl, server.log
-      summary.md, disagreements.csv, review.html      collection runs (prune_compare)
-
-so report_html, `fastsub report` and prune_compare read either kind.
-
-Models start through a server.ModelPool, which keeps the last one running:
+Models start through a models.ModelPool, which keeps the last one running:
 the single-item page reuses it between submissions; `compare` closes it at
 the end. Whichever model is already running goes first. A model that fails
 to start is recorded and skipped (the caller's on_fail may stop the run);
@@ -36,18 +28,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .constants import (
     CANDIDATE_TOP_N,
     DENSE_POOL_N,
     MAX_PER_BASE_LABEL,
+    RETRIEVAL_POOL_N,
     RRF_K,
     __version__,
 )
-from .providers import PROFILES, ProfileProvider
+from .items import item_to_json
+from .models import ProfileProvider, get_profile
 from .workspace import Workspace
 
-ITEM_PAGE = "https://drum.lib.umd.edu/items/{uuid}"
 SINGLE, COLLECTION = "single_item", "collection"
 
 Say = Callable[[str], None]
@@ -69,14 +63,14 @@ def new_item_id() -> str:
     return str(uuidlib.uuid4())
 
 
-def _mins(seconds: float) -> str:
+def mins(seconds: float) -> str:
+    """12s, or 3m 05s."""
     m, s = divmod(int(seconds), 60)
     return f"{m}m {s:02d}s" if m else f"{s}s"
 
 
 def retrieval_record(dense_index: Any, dense_rec: dict) -> dict:
     """RUN.json's `retrieval` block."""
-    from .retrieve import RETRIEVAL_POOL_N
     rec = {"tfidf_pool": RETRIEVAL_POOL_N, "top_n": CANDIDATE_TOP_N,
            "max_per_base_label": MAX_PER_BASE_LABEL, "dense": dense_rec}
     if dense_index is not None:
@@ -96,7 +90,7 @@ class SearchIndex:
     @classmethod
     def load(cls, ws: Workspace, use_dense: bool = True) -> "SearchIndex":
         from .dense import DenseUnavailable, open_dense
-        from .indexing import load_index
+        from .index import load_index
         vectorizer, matrix, meta = load_index(str(ws.index_dir))
         terms = meta["terms"]
         dense, rec = None, {"enabled": False}
@@ -113,20 +107,6 @@ class SearchIndex:
     def candidates(self, item: dict) -> list:
         from .retrieve import retrieve_for_item
         return retrieve_for_item(item, self.vectorizer, self.matrix, self.terms, dense=self.dense)
-
-
-def item_record(item: dict) -> dict:
-    """The item dict -> DSpace item shape, so drum.item_from_json and
-    report_html read it back. The text goes in dc.description.abstract
-    (that field takes text of any length)."""
-    md: dict[str, list[dict]] = {}
-    if item.get("title"):
-        md["dc.title"] = [{"value": item["title"]}]
-    if item.get("abstract"):
-        md["dc.description.abstract"] = [{"value": item["abstract"]}]
-    if item.get("subjects"):
-        md["dc.subject"] = [{"value": s} for s in item["subjects"]]
-    return {"uuid": item["uuid"], "type": "item", "metadata": md}
 
 
 def order_models(models: list[str], warm: str | None) -> list[str]:
@@ -167,27 +147,32 @@ def _run_models(
     on_fail: OnFail | None,
 ) -> None:
     """Each model in turn over the same batch; entries go into run["models"]."""
+    from .models import ServerError
     from .prune import prune_batch
-    from .server import ServerError
 
     any_candidates = any(c for _, c in batch)
     keys = order_models(models, getattr(pool, "warm", None))
     for n, key in enumerate(keys, 1):
-        profile = PROFILES[key]
+        profile = get_profile(key)
         step = f"[{n}/{len(keys)}] {profile.display}"
         out = run_dir / key
         entry: dict[str, Any] = {"gguf": profile.gguf, "sampling": {**profile.sampling, **overrides},
                                  "chat_template_kwargs": profile.chat_template_kwargs}
+        if profile.remote:
+            entry["endpoint"] = profile.endpoint
         counts: Counter = Counter()
         t0 = time.monotonic()
         try:
-            if any_candidates:
+            if any_candidates and profile.remote:
+                say(f"{step}: sending item text to {urlsplit(profile.endpoint).netloc}")
+                provider = ProfileProvider(profile, constrain=constrain, overrides=overrides)
+            elif any_candidates:
                 cold = pool.warm != key
                 if cold:
                     say(f"{step}: starting the model (the first time, this downloads "
                         f"{profile.download_gb:.1f} GB and can take several minutes)")
                 endpoint = pool.endpoint(profile, out / "server.log", tick=lambda s, step=step: say(
-                    f"{step}: still starting ({_mins(s)})"))
+                    f"{step}: still starting ({mins(s)})"))
                 entry["start_s"] = round(time.monotonic() - t0, 1) if cold else 0.0
                 entry["server_log"] = str(pool.log_path)
                 provider = ProfileProvider(profile, endpoint=endpoint, constrain=constrain, overrides=overrides)
@@ -208,7 +193,7 @@ def _run_models(
             entry["results"] = dict(counts)
             entry["judge_s"] = round(time.monotonic() - t1, 1)
             if len(batch) > 1:
-                say(f"{step}: done in {_mins(time.monotonic() - t0)}. Items with suggestions: {counts['ok']}; "
+                say(f"{step}: done in {mins(time.monotonic() - t0)}. Items with suggestions: {counts['ok']}; "
                     f"none fit: {counts['empty']}; answer rejected: {counts['rejected']}; "
                     f"server errors: {counts['error']}; no candidates: {counts['no_candidates']}")
         except ServerError as exc:
@@ -250,7 +235,7 @@ def run_item(
     run_dir = ws.new_run_dir(item.get("title") or "untitled item")
     (run_dir / "items").mkdir()
     (run_dir / "items" / f"{item['uuid']}.json").write_text(
-        json.dumps(item_record(item), ensure_ascii=False, indent=1), encoding="utf-8")
+        json.dumps(item_to_json(item), ensure_ascii=False, indent=1), encoding="utf-8")
     run = _base_record(ws, SINGLE, index, constrain, {})
     run.update(collection={"id": None, "name": item.get("title"), "handle": None},
                item={"id": item["uuid"], "query_source": item.get("query_source"), **(source or {"kind": "form"})},
@@ -269,6 +254,7 @@ class CollectionResult:
     summary: str | None          # None when no model finished (nothing to report)
     disagreements: int = 0
     review: Path | None = None
+    review_error: str | None = None   # why review.html could not be written
 
 
 def run_collection(
@@ -287,9 +273,9 @@ def run_collection(
     on_fail: OnFail | None = None,
 ) -> CollectionResult:
     """Retrieve once for every harvested item, run each model, write the report."""
-    from .drum import load_drum_item
-    from .harvest import item_paths
-    from .prune_compare import write_report
+    from .drum import item_paths
+    from .items import load_item
+    from .runs import write_report
 
     say = progress or (lambda _msg: None)
     overrides = overrides or {}
@@ -297,7 +283,7 @@ def run_collection(
     say(f"Finding candidate headings for {len(paths)} items")
     batch = []
     for p in paths:
-        item = load_drum_item(p)
+        item = load_item(p)
         batch.append((item, index.candidates(item)))
 
     run_dir = ws.new_run_dir(coll.get("name") or coll["id"])
@@ -311,11 +297,10 @@ def run_collection(
     _save(run_dir, run)
 
     try:
-        summary, n_dis = write_report(run_dir, coll.get("name") or "")
+        rep = write_report(run_dir, coll.get("name") or "")
     except FileNotFoundError:
         return CollectionResult(run_dir, None)
-    review = run_dir / "review.html"
-    return CollectionResult(run_dir, summary, n_dis, review if review.exists() else None)
+    return CollectionResult(run_dir, rep.summary, rep.disagreements, rep.review, rep.review_error)
 
 
 def single_runs(ws: Workspace, limit: int | None = None) -> list[tuple[Path, dict]]:

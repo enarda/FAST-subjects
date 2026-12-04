@@ -1,34 +1,24 @@
-"""Phase 5 -- review page for a comparison run.
+"""The review page: one self-contained review.html for a run, read item by
+item.
 
-Reads what a `fastsub compare` run leaves in its run folder and writes one
-self-contained page, review.html, that a cataloger can read item by item:
+Reads what a run leaves in its folder:
 
     <run>/RUN.json                       provenance, per-model status
-    <run>/<profile>/runlog.jsonl         status, included labels, raw completion
-    <run>/<profile>/candidate_sets.jsonl the candidate list every model saw
+    <run>/<profile>/runlog.jsonl         status, kept labels, raw answer
+    <run>/<profile>/candidate_sets.jsonl the candidates every model saw
     <home>/collections/<id>/items/*.json harvested DRUM records (abstract,
-                                         existing subjects, query tier)
+                                         existing subjects)
 
-Per item the page shows the abstract and existing subject terms, then the
-candidate headings with which models kept each one and the rationale the
-model gave (parsed out of the escaped `raw` string in the run log), with the
-FAST record linked. The items where models differ, or where a model's
-answer was rejected, are one click away. Selected headings can be copied as
-MARC 650 lines.
+Per item the page shows the text and existing subject terms, then the
+candidates with which models kept each one and why (parsed from the run
+log's raw answer), the FAST record linked. Suggested headings (the vote,
+runs.suggested) come first, then set-aside ones. Selected headings can be
+copied as MARC lines, built by marc.line.
 
-The page needs no network access and no other file: data is embedded.
-Called from prune_compare.write_report, so `compare` and `report` both
-regenerate it; also runnable alone:
+The page needs no network and no other file: its data is embedded.
+runs.write_report writes it for `compare` and `report`; it also runs alone:
 
-    python -m fastsub.report_html "<run folder>"
-
-Version 1.1. Reads the run-log format of fastsub 0.2.0 (item_title present;
-older logs fall back to the harvested record for the title). 1.1 (fastsub
-0.5.0): the text tier comes from the run log's query_source; logs without it
-are resolved by the pre-0.5.0 collection-description rule. Each item carries
-`sug`, the vote rule's result (prune_compare.suggested; null when fewer than
-VOTE_MIN_MODELS models judged it): the page lists suggested headings first,
-then set-aside ones, and the MARC lines default to the suggested set.
+    python -m fastsub.review_page "<run folder>"
 """
 
 from __future__ import annotations
@@ -38,10 +28,12 @@ import json
 import sys
 from pathlib import Path
 
-from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES
-from .prune_compare import ITEM_PAGE, _JUDGED, load_run_dir, suggested
+from . import marc
+from .constants import VOTE_MIN_MODELS, VOTE_MIN_VOTES, __version__
+from .drum import ITEM_PAGE
+from .items import TIERS, load_item
+from .runs import JUDGED, load_run_dir, suggested
 
-VERSION = "1.1"
 PAGE_NAME = "review.html"
 RAW_CAP = 4000   # characters of a rejected/errored raw completion kept in the page
 
@@ -72,7 +64,7 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 def _display_names() -> dict[str, str]:
     try:
-        from .providers import PROFILES
+        from .models import PROFILES
         return {k: p.display for k, p in PROFILES.items()}
     except Exception:
         return {}
@@ -82,7 +74,7 @@ def _harvest_dir(run_dir: Path, run: dict, items_dir: Path | None) -> Path | Non
     """<home>/runs/<run>/ -> <home>/collections/<collection id>/ (workspace.py layout)."""
     if items_dir:
         return Path(items_dir)
-    if (run_dir / "items").is_dir():      # single-item run (0.7.0): the item is in the run folder
+    if (run_dir / "items").is_dir():      # single-item run: the item is in the run folder
         return run_dir
     cid = (run.get("collection") or {}).get("id")
     if not cid:
@@ -91,23 +83,11 @@ def _harvest_dir(run_dir: Path, run: dict, items_dir: Path | None) -> Path | Non
     return d if (d / "items").is_dir() else None
 
 
-def _harvested(coll_dir: Path | None, ids: list[str], legacy: bool = False) -> dict[str, dict]:
-    """item_id -> {title, abstract, subjects, query_source}, resolved the same
-    way the run resolved them, so the tier shown is the tier that was
-    queried. Any failure leaves the page without that context rather than
-    failing the report.
-
-    legacy: the run predates v0.5.0 (its log records no query_source).
-    Those runs substituted the collection description for items with no
-    text of their own; the page shows that description and labels the item
-    collection_description, or title_subjects when the collection had no
-    description and nothing was substituted (0.4.0 mislabeled that case)."""
+def _harvested(coll_dir: Path | None, ids: list[str]) -> dict[str, dict]:
+    """item_id -> {title, abstract, subjects, query_source}, read the same
+    way the run read them. A record that cannot be read leaves the page
+    without that item's context rather than failing the page."""
     if not coll_dir:
-        return {}
-    try:
-        from .drum import load_drum_item
-        coll = (_read_json(coll_dir / "collection.json") or {}) if legacy else {}
-    except Exception:
         return {}
     out: dict[str, dict] = {}
     for iid in ids:
@@ -115,11 +95,9 @@ def _harvested(coll_dir: Path | None, ids: list[str], legacy: bool = False) -> d
         if not p.exists():
             continue
         try:
-            it = load_drum_item(p)
+            it = load_item(p)
         except Exception:
             continue
-        if legacy and it.get("query_source") == "title_subjects" and coll.get("description"):
-            it = {**it, "abstract": coll["description"], "query_source": "collection_description"}
         out[iid] = {"title": it.get("title"), "abstract": it.get("abstract"),
                     "subjects": it.get("subjects") or [], "qsrc": it.get("query_source")}
     return out
@@ -136,7 +114,7 @@ def _category(res: dict[str, dict]) -> str:
     agree: judged, identical sets, at least one heading."""
     if any(r["s"] in ("rejected", "error") for r in res.values()):
         return "problem"
-    judged = [r for r in res.values() if r["s"] in _JUDGED]
+    judged = [r for r in res.values() if r["s"] in JUDGED]
     if not judged:
         return "problem" if res else "none"
     sets = {frozenset(r["inc"]) for r in judged}
@@ -169,8 +147,7 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
                 cands[iid] = []
                 order.append(iid)
 
-    legacy = not any("query_source" in r for recs in logs.values() for r in recs)
-    harvested = _harvested(_harvest_dir(run_dir, run, items_dir), order, legacy)
+    harvested = _harvested(_harvest_dir(run_dir, run, items_dir), order)
     run_models = run.get("models") or {}
 
     items = []
@@ -203,13 +180,15 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
             "br": [b.get("label") for b in c.get("broader", []) if isinstance(b, dict) and b.get("label")],
             "id": c.get("fast_id", ""),
             "src": c.get("sources") or {},
+            "m": marc.line(c["label"], c.get("facet", ""), c.get("fast_id", ""), c.get("uri", "")),
         } for c in cands[iid]]
         known = {r["l"] for r in rows}
         for r in res.values():   # a kept label missing from the list is shown, not dropped
             for lab in r["inc"]:
                 if lab not in known:
                     rows.append({"l": lab, "u": "", "f": "", "lex": None, "use": None,
-                                 "fin": None, "br": [], "id": "", "src": {}, "x": 1})
+                                 "fin": None, "br": [], "id": "", "src": {}, "x": 1,
+                                 "m": marc.line(lab, "")})
                     known.add(lab)
 
         h = harvested.get(iid, {})
@@ -245,9 +224,10 @@ def build_payload(run_dir: str | Path, title: str = "", items_dir: str | Path | 
             "runmodels": {k: {"status": v.get("status"), "gguf": v.get("gguf"),
                               "sampling": v.get("sampling")} for k, v in run_models.items()},
             "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "tool": f"report_html {VERSION}",
+            "tool": f"fastsub {__version__}",
             "context": bool(harvested),
             "vote": {"min_models": VOTE_MIN_MODELS, "min_votes": VOTE_MIN_VOTES},
+            "tiers": {k: [t.label, int(t.thin)] for k, t in TIERS.items()},
         },
         "models": [{"key": m, "name": names.get(m, m)} for m in logs],
         "summary": summary.read_text(encoding="utf-8") if summary.exists() else "",
@@ -363,9 +343,7 @@ footer{color:var(--mute);font-size:12px;padding:14px 24px;border-top:1px solid v
 const D = JSON.parse(document.getElementById('data').textContent);
 const M = D.models, ITEMS = D.items, MI = Object.fromEntries(M.map((m,i)=>[m.key,i%4]));
 const JUDGED = ['ok','empty'];
-const TAG = {topical:'650',geographic:'651',personal:'600',corporate:'610',event:'611',chronological:'648',form:'655',title:'630'};
-const FREE = new Set(['600','610','611','630']);
-const QS = {item_abstract:['Abstract',0],item_description:['Description',0],title_subjects:['Title and keywords only',1],entered_text:['Entered text',0],collection_description:['Collection text (fallback)',1]};
+const QS = D.meta.tiers || {};
 const S = {sel:null, cat:'all', q:'', unsel:false, view:'items', scope:'sug'};
 const V = D.meta.vote || {min_models:3, min_votes:2};
 const $ = id => document.getElementById(id);
@@ -406,11 +384,6 @@ function renderNav(){
   $('nav').querySelectorAll('.chip').forEach(c => c.onclick = () => { S.cat = c.dataset.c; const v = visible(); if (v.length && !v.some(i=>i.id===S.sel)) S.sel = v[0].id; renderNav(); renderMain(); });
   $('nav').querySelectorAll('button.it').forEach(b => b.onclick = () => select(b.dataset.i));
 }
-function fst(c){
-  if (c.id && /^fst\d+$/.test(c.id)) return c.id;
-  const m = String(c.u||'').match(/(\d+)\s*$/);
-  return m ? 'fst' + m[1].padStart(8,'0') : null;
-}
 function marc(it){
   const j = judged(it);
   const keep = c => { const k = keptBy(it,c.l);
@@ -419,13 +392,7 @@ function marc(it){
     if (S.scope==='all') return k.length>0 && k.length===j.length;
     return k.some(m=>m.key===S.scope); };
   const rows = it.cands.filter(keep), lines = []; let skipped = 0;
-  rows.forEach(c => {
-    const tag = TAG[(c.f||'topical').toLowerCase()] || null;
-    if (!tag) { skipped++; return; }
-    const [a, ...x] = c.l.split('--');
-    const n = fst(c);
-    lines.push(`${tag} ${FREE.has(tag)?'_':'#'}7 $a ${a}` + x.map(s=>` $x ${s}`).join('') + ' $2 fast' + (n ? ` $0 (OCoLC)${n}` : ''));
-  });
+  rows.forEach(c => { if (c.m) lines.push(c.m); else skipped++; });
   return {lines, skipped, n: rows.length};
 }
 function candRow(c, it){
@@ -545,7 +512,7 @@ draw();
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1:
-        print('usage: python -m fastsub.report_html "<run folder>"', file=sys.stderr)
+        print('usage: python -m fastsub.review_page "<run folder>"', file=sys.stderr)
         return 2
     print(write_html(args[0]))
     return 0
