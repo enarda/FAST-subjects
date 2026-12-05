@@ -29,13 +29,14 @@ New: `items.py` (the item and its tiers, moved out of `drum`), `marc.py`.
 
 - The `local_ministral` provider and its settings (`PRUNE_PROVIDER`, `PRUNE_LOCAL_ENDPOINT`, `PRUNE_MODEL`). Every model runs through a profile.
 - `facet_filter` on word search (unused), `build_replaced_by_map` (unused; `replaced_by` stays in the records), the rerank's internal assert, `verify_phase4_revisions.py` (a one-time check for 0.4.0), `load_drum_collection`, the legacy model-name aliases.
+- `compare_dense`, the study that compared meaning search with word search (its result is in `docs/DECISIONS.md`), and the `context` text mode only it used.
 - `data/` (a stats file and a 0.3.0 preview CSV) and the phase documents. Their reasoning is in `docs/DECISIONS.md`; their history is in git.
 
 **Added**
 
 - The `api` model, which replaces the reserved `api` provider flag: a remote OpenAI-compatible endpoint set by `FASTSUB_API_ENDPOINT`, `FASTSUB_API_MODEL` and `FASTSUB_API_KEY`, chosen with `fastsub compare --models api`. It needs no llama.cpp, is never part of "all", and is not yet offered on the single-item page.
 - `LICENSE` (MIT), `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `ROADMAP.md`.
-- Tests read their large fixtures from `$FASTSUB_TEST_DATA` (default `tests/data/`). `tests/test_marc.py`.
+- Tests grouped by module (`test_index`, `test_retrieve`, `test_items`, `test_models`, `test_runs`, `test_marc` new). Only the record reader's check against the real FAST file needs files outside the repository; it reads them from `$FASTSUB_TEST_DATA` (default `tests/data/`).
 
 ## 0.7.1 (2026-12-01)
 

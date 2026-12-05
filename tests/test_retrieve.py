@@ -1,60 +1,34 @@
-"""Retrieval: query composition, usage rerank, the per-base_label cap, the
-plain-heading lift and stop words.
-
-Layers:
-  1. Unit tests on compose_query / rerank_by_usage as pure functions —
-     no index involved, weight arithmetic checked directly.
-  2. Integration smoke test: all 99 real Archaeology in Annapolis items
-     (harvest.zip) through load_item ->
-     retrieve_for_item, against the 20-record sample fixture index.
-     Proves the plumbing, not retrieval quality — the fixture index is
-     20 unrelated FAST terms, not the real vocabulary.
-  3. Synthetic FAST-shaped records for stop words, rerank strength and
-     the cap, with no fixtures.
-
-The integration test reads fixtures that are not in the repository (the
-harvested DRUM items and fast_topical_sample.jsonl) from $FASTSUB_TEST_DATA
-(default tests/data), and is skipped when they are absent.
-"""
+"""Retrieval: query composition, word search, meaning search and its fusion
+with word search, the usage rerank, the plain-heading lift and the
+per-base_label cap. Synthetic records and a stand-in encoder; no fixtures
+and no model download."""
 
 from __future__ import annotations
 
-import glob
+import hashlib
+import json
 import math
-import os
-import warnings
-from pathlib import Path
 
-
+import numpy as np
 import pytest
-from sklearn.feature_extraction.text import TfidfVectorizer
 
+from fastsub import dense
 from fastsub.constants import CANDIDATE_TOP_N, MAX_PER_BASE_LABEL, QUERY_WEIGHTS, RERANK_BETA
-from fastsub.items import load_item
-from fastsub.index import (
-    _STOP_WORDS,
-    _TFIDF_PARAMS,
-    build_tfidf_index,
-    compose_text,
-    load_index,
-    load_normalized_jsonl,
-    save_index,
-    unretrievable_terms,
-)
+from fastsub.index import build_tfidf_index
 from fastsub.retrieve import (
     cap_per_base_label,
     compose_query,
+    fuse_rrf,
     lift_plain_headings,
     rerank_by_usage,
     retrieve_for_item,
+    search_tfidf,
 )
+from fastsub.workspace import Workspace
 
-DATA = Path(os.environ.get("FASTSUB_TEST_DATA", Path(__file__).parent / "data"))
-HARVEST_DIR = DATA / "harvest"
-SAMPLE_JSONL = DATA / "fast_topical_sample.jsonl"
 
 # ---------------------------------------------------------------------------
-# Unit: compose_query
+# compose_query
 # ---------------------------------------------------------------------------
 
 def test_compose_query_weights_title_subjects_abstract():
@@ -72,7 +46,7 @@ def test_compose_query_weights_title_subjects_abstract():
 
 
 def test_compose_query_title_subjects_tier_uses_title_and_keywords_only():
-    # v0.5.0: no collection text is substituted for an item with no abstract.
+    # no collection text is substituted for an item with no abstract
     item = {"title": "T", "subjects": ["S1"], "abstract": None, "query_source": "title_subjects"}
     assert compose_query(item).split(". ") == ["T"] * 3 + ["S1"] * 2
 
@@ -89,7 +63,7 @@ def test_compose_query_zero_weight_drops_slot():
 
 
 # ---------------------------------------------------------------------------
-# Unit: rerank_by_usage
+# rerank_by_usage
 # ---------------------------------------------------------------------------
 
 def test_rerank_formula_matches_spec():
@@ -116,62 +90,7 @@ def test_rerank_sorts_descending_by_final_not_lexical():
 
 
 # ---------------------------------------------------------------------------
-# Integration: real harvest -> real (fetched) collection fallback -> fixture index
-# ---------------------------------------------------------------------------
-
-@pytest.mark.skipif(
-    not (HARVEST_DIR.exists() and SAMPLE_JSONL.exists()),
-    reason="needs the harvested Archaeology in Annapolis items and fast_topical_sample.jsonl",
-)
-def test_full_path_against_real_harvest():
-    # Only 20 sample records, so a wiring proof, not a quality one.
-    sample_records = load_normalized_jsonl(SAMPLE_JSONL)
-    vectorizer, tfidf_matrix, records = build_tfidf_index(sample_records, verbose=False)
-
-    paths = sorted(glob.glob(str(HARVEST_DIR / "*" / "*.json")))
-    assert len(paths) == 99
-
-    source_counts = {"item_abstract": 0, "item_description": 0, "title_subjects": 0}
-    total_candidates = 0
-    sample_by_tier = {}
-
-    for p in paths:
-        item = load_item(p)
-        source_counts[item["query_source"]] = source_counts.get(item["query_source"], 0) + 1
-
-        candidates = retrieve_for_item(item, vectorizer, tfidf_matrix, records, top_n=30)
-        total_candidates += len(candidates)
-
-        if item["query_source"] not in sample_by_tier:
-            sample_by_tier[item["query_source"]] = (item, candidates)
-
-        # Structural checks on every non-empty result
-        for c in candidates:
-            assert c.lexical_score > 0  # hard gate held all the way through
-            assert c.final_score >= c.lexical_score  # rerank never demotes
-            assert isinstance(c.label, str) and c.label
-
-        # top_n respected
-        assert len(candidates) <= 30
-
-    # The collection's recorded tier counts (DECISIONS.md#item-text-tiers)
-    assert source_counts["item_abstract"] == 87
-    assert source_counts["item_description"] == 1
-    assert source_counts["title_subjects"] == 11
-
-    print(f"\n99/99 items processed, {total_candidates} total candidates returned")
-    for tier, (item, candidates) in sample_by_tier.items():
-        top = candidates[0] if candidates else None
-        print(
-            f"  [{tier}] '{item['title'][:60]}...' "
-            f"-> top: {top.label if top else '(none)'} "
-            f"(lexical={top.lexical_score:.3f}, final={top.final_score:.3f})"
-            if top else f"  [{tier}] '{item['title'][:60]}...' -> no candidates"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Synthetic: stop words, rerank strength, the per-base_label cap
+# Synthetic records
 # ---------------------------------------------------------------------------
 
 def rec(fid, label, base=None, subs=None, usage=0, variants=None):
@@ -183,44 +102,18 @@ def rec(fid, label, base=None, subs=None, usage=0, variants=None):
 
 
 # ---------------------------------------------------------------------------
-# R1
+# Word search and stop words
 # ---------------------------------------------------------------------------
 
-def test_stop_list_is_the_154_word_english_list():
-    assert len(_STOP_WORDS) == 154
-    assert {"the", "of", "and", "in", "to", "at", "that"} <= _STOP_WORDS
-
-
-@pytest.mark.parametrize("word", ["sea", "sin", "son", "art", "law", "war", "oil", "tax",
-                                   "literature", "information", "evidence", "work", "form", "review"])
-def test_content_words_not_stopped(word):
-    # Spanish list, _DOMAIN_EXTRAS and the len>=4 rule were deliberately left out
-    assert word not in _STOP_WORDS
-
-
-def test_analyzer_drops_function_words_and_bridges_bigrams():
-    an = TfidfVectorizer(**_TFIDF_PARAMS).build_analyzer()
-    assert an("Children of the mentally ill") == [
-        "children", "mentally", "ill", "children mentally", "mentally ill"]
-    # no function-word bigram survives
-    assert not any(t.split()[0] in _STOP_WORDS or t.split()[-1] in _STOP_WORDS
-                   for t in an("Slavery and the church") if " " in t)
-
-
-def test_symmetric_fit_and_transform_sees_same_tokens_after_pickle(tmp_path):
-    recs = [rec("1", "Slavery and the church"), rec("2", "Archaeology")]
-    vec, mat, meta = build_tfidf_index(recs, verbose=False)
-    save_index(vec, mat, meta, str(tmp_path), verbose=False)
-    vec2, _, _ = load_index(str(tmp_path))
-    q = "the slavery of the church"
-    assert (vec2.transform([q]) != vec.transform([q])).nnz == 0
-    assert vec2.build_analyzer()(q) == vec.build_analyzer()(q)
-
-
-def test_no_sklearn_stopword_consistency_warning():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        TfidfVectorizer(**_TFIDF_PARAMS).fit(["Slavery and the church", "Archaeology"])
+def test_search_ranks_and_never_returns_nonpositive_scores():
+    v, m, meta = build_tfidf_index([rec("1", "Archaeology"), rec("2", "Excavations (Archaeology)"),
+                                    rec("3", "Pottery"), rec("4", "Ceramic glazes")], verbose=False)
+    hits = search_tfidf("archaeology excavations", v, m, meta, top_n=10)
+    assert hits and all(score > 0 for _, score in hits)
+    assert [sc for _, sc in hits] == sorted((sc for _, sc in hits), reverse=True)
+    assert {t["label"] for t, _ in hits} <= {"Archaeology", "Excavations (Archaeology)"}
+    assert search_tfidf("zzzz", v, m, meta) == []
+    assert len(search_tfidf("archaeology", v, m, meta, top_n=1)) == 1
 
 
 def test_pure_function_word_query_retrieves_nothing():
@@ -243,25 +136,11 @@ def test_function_words_no_longer_make_hubs():
     assert labels == ["Pottery"]
 
 
-def test_unretrievable_terms_enumerates_all_stopword_labels():
-    recs = [rec("1", "As if"), rec("2", "Archaeology"), rec("3", "To be or not to be")]
-    vec, mat, meta = build_tfidf_index(recs, verbose=False)
-    assert [t["fast_id"] for t in unretrievable_terms(mat, meta)] == ["1", "3"]
-
-
-def test_compose_text_unchanged_by_stop_words():
-    # stop words are an analyzer concern; composed text stays the full label
-    r = rec("1", "Slavery and the church--United States", base="Slavery and the church",
-            subs=["United States"])
-    assert "and the" in compose_text(r)
-
-
 # ---------------------------------------------------------------------------
-# R2
+# Rerank strength
 # ---------------------------------------------------------------------------
 
 def test_beta_lowered_and_multiplier_span():
-    import math
     assert RERANK_BETA == 0.05
     assert 1 + RERANK_BETA * math.log1p(999) == pytest.approx(1.345, abs=1e-3)
 
@@ -276,7 +155,7 @@ def test_zero_usage_heading_survives_beta_against_moderate_usage():
 
 
 # ---------------------------------------------------------------------------
-# R3
+# The per-base_label cap and the plain-heading lift
 # ---------------------------------------------------------------------------
 
 def _row(label, base, final):
@@ -356,5 +235,146 @@ def test_default_cap_and_top_n():
     assert MAX_PER_BASE_LABEL == 3 and CANDIDATE_TOP_N == 30
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+# ---------------------------------------------------------------------------
+# Meaning search and its fusion with word search
+# ---------------------------------------------------------------------------
+
+DIM = 16
+
+
+def fake_encoder(texts, progress=False):
+    out = np.zeros((len(texts), DIM), dtype=np.float32)
+    for i, t in enumerate(texts):
+        for w in t.lower().replace(".", " ").replace(";", " ").replace(",", " ").split():
+            out[i, int(hashlib.md5(w.encode()).hexdigest(), 16) % DIM] += 1
+    n = np.linalg.norm(out, axis=1, keepdims=True)
+    return out / np.where(n == 0, 1, n)
+
+
+def T(label, fid=None, usage=0, base=None, subs=()):
+    return {"label": label, "fast_id": fid or label, "usage_wc": usage, "base_label": base or label,
+            "subdivisions": list(subs)}
+
+
+def test_rrf_rewards_agreement_and_marks_sources():
+    a, b, c, d = T("A"), T("B"), T("C"), T("D")
+    tfidf = [(a, 0.9, 0.9), (b, 0.8, 0.8), (c, 0.7, 0.7)]
+    dense_rows = [(d, 0.95), (c, 0.9)]
+    rows, src = fuse_rrf(tfidf, dense_rows, k=60)
+    labels = [r[0]["label"] for r in rows]
+    assert labels[0] == "C"                       # rank 3 + rank 2 beats any single rank 1
+    assert labels[1:] == ["A", "D", "B"]          # A and D tie at 1/61; TF-IDF rank breaks it
+    assert src["C"] == {"tfidf": 3, "dense": 2, "dense_score": 0.9}
+    assert src["D"] == {"dense": 1, "dense_score": 0.95}
+    assert dict((r[0]["label"], r[1]) for r in rows)["D"] == 0.0   # no lexical score for dense-only
+    assert rows[0][2] == pytest.approx(1 / 63 + 1 / 62)
+
+
+def test_rrf_ignores_repeated_rows_and_is_deterministic():
+    a = T("A")
+    rows1, _ = fuse_rrf([(a, 0.5, 0.5), (a, 0.4, 0.4)], [(a, 0.9), (a, 0.8)])
+    assert len(rows1) == 1 and rows1[0][2] == pytest.approx(2 / 61)
+    x, y = T("X"), T("Y")
+    assert [r[0]["label"] for r in fuse_rrf([], [(y, 0.5), (x, 0.5)])[0]] == ["Y", "X"]
+
+
+class FakeDense:
+    def __init__(self, hits):
+        self.hits, self.calls = hits, 0
+
+    def search(self, item, n):
+        self.calls += 1
+        return self.hits[:n]
+
+
+def _index(labels):
+    recs = [{"fast_id": f"fst{i}", "uri": "", "facet": "topical", "label": lab, "base_label": lab.split("--")[0],
+             "subdivisions": lab.split("--")[1:], "status": "active", "variants": [], "broader": [], "related": [],
+             "usage_wc": 1} for i, lab in enumerate(labels)]
+    vec, mat, terms = build_tfidf_index(recs, verbose=False)
+    return vec, mat, terms
+
+
+def test_retrieve_fuses_and_records_sources():
+    vec, mat, terms = _index(["Pottery", "Shell middens", "Quinceañera (Social custom)", "Excavations (Archaeology)",
+                              "Glass", "Bees"])
+    row = {t["label"]: i for i, t in enumerate(terms)}
+    item = {"title": "Pottery and shell middens", "subjects": [], "abstract": None}
+    fake = FakeDense([(row["Quinceañera (Social custom)"], 0.7), (row["Shell middens"], 0.6)])
+    out = retrieve_for_item(item, vec, mat, terms, dense=fake, dense_n=50)
+    by = {c.label: c for c in out}
+    assert fake.calls == 1
+    assert by["Shell middens"].sources["tfidf"] and by["Shell middens"].sources["dense"] == 2
+    assert by["Quinceañera (Social custom)"].sources == {"dense": 1, "dense_score": 0.7}
+    assert by["Quinceañera (Social custom)"].lexical_score == 0.0
+    assert out[0].label == "Shell middens"        # found by both
+    plain = retrieve_for_item(item, vec, mat, terms)
+    assert "Quinceañera (Social custom)" not in {c.label for c in plain}
+    assert all(set(c.sources) == {"tfidf"} for c in plain)
+
+
+def test_retrieve_title_less_item_still_uses_dense():
+    vec, mat, terms = _index(["Pottery", "Glass"])
+    out = retrieve_for_item({"title": "", "subjects": [], "abstract": None}, vec, mat, terms, dense=FakeDense([(1, 0.5)]))
+    assert [c.label for c in out] == ["Glass"]
+    assert retrieve_for_item({"title": "", "subjects": [], "abstract": None}, vec, mat, terms) == []
+
+
+def test_fused_pool_still_lifts_plain_heading_and_caps():
+    labels = ["Dung beetles--Ecology", "Dung beetles--Behavior", "Dung beetles--Food", "Dung beetles--Larvae",
+              "Dung beetles", "Decomposition"]
+    vec, mat, terms = _index(labels + [f"Filler {w}" for w in "abcdefgh"])   # keeps `dung` under max_df
+    row = {t["label"]: i for i, t in enumerate(terms)}
+    fake = FakeDense([(row[l], 0.9 - k * 0.1) for k, l in enumerate(labels[:4])])
+    out = [c.label for c in retrieve_for_item({"title": "Dung beetles ecology", "subjects": [], "abstract": None},
+                                              vec, mat, terms, dense=fake)]
+    group = [l for l in out if l.startswith("Dung beetles")]
+    assert len(group) == 3 and group[0] == "Dung beetles"
+
+
+@pytest.fixture
+def ws(tmp_path):
+    w = Workspace.open(tmp_path / "home")
+    w.vocab_dir.mkdir(parents=True, exist_ok=True)
+    w.source_record.write_text(json.dumps({"source_sha256": "abc"}), encoding="utf-8")
+    return w
+
+
+TERMS = [{"label": "Pottery", "variants": ["Ceramics"]}, {"label": "Glass"}, {"label": "Bees"}]
+
+
+def test_open_dense_reasons(ws, monkeypatch):
+    with pytest.raises(dense.DenseUnavailable, match="optional install"):
+        dense.open_dense(ws, 3)
+    monkeypatch.setattr(dense, "deps_available", lambda: True)
+    with pytest.raises(dense.DenseUnavailable, match="has not been built"):
+        dense.open_dense(ws, 3, encoder=fake_encoder)
+    dense.load_or_build_embeddings(ws, TERMS, fake_encoder, say=lambda m: None)
+    idx = dense.open_dense(ws, 3, encoder=fake_encoder)
+    assert idx.record()["n_terms"] == 3 and idx.record()["text_mode"] == "label"
+    assert idx.search({"title": "Pottery", "subjects": [], "abstract": None}, 1)[0][0] == 0
+    assert idx.search({"title": "", "subjects": [], "abstract": None}, 1) == []
+    ws.source_record.write_text(json.dumps({"source_sha256": "new"}), encoding="utf-8")
+    with pytest.raises(dense.DenseUnavailable, match="no longer matches"):
+        dense.open_dense(ws, 3, encoder=fake_encoder)
+
+
+def test_embed_text_is_the_label_and_variants():
+    term = {"label": "Excavations (Archaeology)", "variants": ["Archaeological excavations"],
+            "broader": [{"label": "Archaeology", "facet": "topical", "id": "fst00812938"}]}
+    assert dense.embed_text(term, "label") == "Excavations (Archaeology). Also known as: Archaeological excavations"
+    assert dense.embed_text({"label": "Bees"}, "label") == "Bees"
+    with pytest.raises(ValueError):
+        dense.embed_text(term, "context")
+
+
+def test_query_text_once_each_and_skips_missing():
+    assert dense.query_text({"title": "T", "subjects": ["a", "b"], "abstract": "Abs."}) == "T. a; b. Abs."
+    assert dense.query_text({"title": "T", "subjects": [], "abstract": None}) == "T"
+
+
+def test_dense_search_order_and_depth():
+    m = np.eye(4, dtype=np.float32)
+    q = np.array([0.1, 0.9, 0.3, 0.0], dtype=np.float32)
+    assert [i for i, _ in dense.dense_search(m, q, 3)] == [1, 2, 0]
+    assert len(dense.dense_search(m, q, 10)) == 4

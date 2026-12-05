@@ -1,8 +1,10 @@
-"""Vote rule (ruling 2026-11-18): filter only when 3+ models judged the
+"""Run folders: the vote rule and the report.
+
+The vote (DECISIONS.md#vote-rule): filter only when 3+ models judged the
 item; then a heading needs 2+ votes. Empty answers count as judgments;
 rejected and error do not."""
 
-from fastsub.runs import suggested, vote_summary
+from fastsub.runs import agreement, suggested, summarize, vote_summary, write_disagreements
 
 
 def r(status, *inc, iid="x"):
@@ -33,3 +35,22 @@ def test_vote_summary_counts():
             "m2": [r("ok", "A"), r("rejected", iid="y")],
             "m3": [r("empty"), r("ok", "Q", iid="y")]}
     assert vote_summary(logs).splitlines()[-1] == "| 1 | 1 | 2 | 1 | 1 |"
+
+
+def rec(item, provider, status, included, digest="d", lat=1.0):
+    return {"item_id": item, "provider": provider, "status": status, "n_included": len(included),
+            "included": included, "candidate_digest": digest,
+            "stats": {"latency_s": lat, "completion_tokens": 10, "finish_reason": "stop"}}
+
+
+def test_report_pieces(tmp_path):
+    logs = {
+        "A": [rec("1", "A", "ok", ["x", "y"]), rec("2", "A", "empty", []), rec("3", "A", "rejected", [])],
+        "B": [rec("1", "B", "ok", ["x"]), rec("2", "B", "empty", []), rec("3", "B", "ok", ["z"], digest="OTHER")],
+    }
+    assert "| A | 3 | 33% | 33% | 33% |" in summarize(logs)
+    table, warnings = agreement(logs)
+    assert "| A vs B | 2 | 0.75 | 0 |" in table          # item 3 excluded: A rejected
+    assert any("item 3" in w for w in warnings)
+    n = write_disagreements(logs, tmp_path / "d.csv")
+    assert n == 2                                          # item 1 (differs), item 3 (A not judged)

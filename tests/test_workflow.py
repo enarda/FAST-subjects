@@ -383,7 +383,7 @@ def test_meaning_search_setup_compare_and_baseline(home, drum, fake_server, monk
     """0.6.0 through the CLI: setup builds the meaning-search embeddings,
     compare fuses them and records it, --no-dense gives the baseline."""
     from fastsub import dense
-    from tests.test_fusion import fake_encoder
+    from test_retrieve import fake_encoder
 
     # without the optional install: compare runs word search only and says why
     assert cli.main(["compare", "--home", str(home), "--collection", COLL, "--models", "qwen3.5-4b", "--yes"]) == 0

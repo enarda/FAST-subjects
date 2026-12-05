@@ -1,4 +1,5 @@
-"""Provider layer + run-log + compare tests. Mock HTTP server, no real model."""
+"""The models: profiles, request bodies, the api slot, the pool, and judging
+over HTTP against a mock server. No real model."""
 from __future__ import annotations
 
 import json
@@ -12,7 +13,6 @@ from fastsub.prune import (
     ManualProvider, get_provider, prune_batch,
     prune_item, prune_item_detailed,
 )
-from fastsub.runs import agreement, summarize, write_disagreements
 from fastsub.models import (
     PROFILES, ModelPool, ProfileProvider, ServerError, api_profile, sanitize_completion,
     selection_schema, serve_command,
@@ -231,24 +231,3 @@ def test_batch_run_log(server, tmp_path):
     assert rec["provider"] == "qwen3.5-4b" and rec["status"] == "ok"
     assert rec["included"] == ["Excavations (Archaeology)"] and len(rec["candidate_digest"]) == 12
     assert (tmp_path / "candidate_sets.jsonl").exists()
-
-
-# -- compare -----------------------------------------------------------------
-
-def rec(item, provider, status, included, digest="d", lat=1.0):
-    return {"item_id": item, "provider": provider, "status": status, "n_included": len(included),
-            "included": included, "candidate_digest": digest,
-            "stats": {"latency_s": lat, "completion_tokens": 10, "finish_reason": "stop"}}
-
-
-def test_report_pieces(tmp_path):
-    logs = {
-        "A": [rec("1", "A", "ok", ["x", "y"]), rec("2", "A", "empty", []), rec("3", "A", "rejected", [])],
-        "B": [rec("1", "B", "ok", ["x"]), rec("2", "B", "empty", []), rec("3", "B", "ok", ["z"], digest="OTHER")],
-    }
-    assert "| A | 3 | 33% | 33% | 33% |" in summarize(logs)
-    table, warnings = agreement(logs)
-    assert "| A vs B | 2 | 0.75 | 0 |" in table          # item 3 excluded: A rejected
-    assert any("item 3" in w for w in warnings)
-    n = write_disagreements(logs, tmp_path / "d.csv")
-    assert n == 2                                          # item 1 (differs), item 3 (A not judged)

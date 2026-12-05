@@ -1,8 +1,8 @@
 """Dense (sentence-embedding) retrieval: the second source of the candidate pool.
 
-all-MiniLM-L6-v2, L2-normalized embeddings, dot-product search; proven
-against TF-IDF on the 2026-10-21 items before it joined the pipeline
-(compare_dense; DECISIONS.md#dense-retrieval).
+all-MiniLM-L6-v2, L2-normalized embeddings, dot-product search; compared
+with TF-IDF on the 2026-10-21 items before it joined the pipeline
+(DECISIONS.md#dense-retrieval).
 retrieve.retrieve_for_item fuses its ranking with the TF-IDF pool; nothing
 else calls it.
 
@@ -12,9 +12,8 @@ cached under <home>/vocabulary/dense/<model>-<mode>/ with DENSE.json
 (model, text mode, record count, the index's FAST source checksum). Without
 either, retrieval runs on TF-IDF alone and the run record says why.
 
-Embedding text: the label plus "Also known as: <variants>" (mode `label`,
-the one the pipeline uses). Mode `context` adds broader labels; it scored
-slightly lower in the comparison and is kept for compare_dense only.
+Embedding text: the label plus "Also known as: <variants>" (text mode
+`label`, recorded in DENSE.json and the cache folder name).
 Item text: title, keywords and abstract once each (query_text).
 """
 
@@ -33,7 +32,6 @@ from .constants import DENSE_MODEL, DENSE_TEXT_MODE, __version__
 from .workspace import Workspace
 
 Encoder = Callable[..., np.ndarray]   # (texts, progress=False) -> L2-normalized float32 rows
-MODES = ("label", "context")
 
 
 class DenseUnavailable(RuntimeError):
@@ -49,11 +47,7 @@ def embed_text(term: dict, mode: str) -> str:
     parts = [term["label"]]
     if term.get("variants"):
         parts.append("Also known as: " + ", ".join(term["variants"]))
-    if mode == "context":
-        broader = [b["label"] for b in term.get("broader", []) if isinstance(b, dict) and b.get("label")]
-        if broader:
-            parts.append("Broader: " + "; ".join(broader))
-    elif mode != "label":
+    if mode != "label":
         raise ValueError(f"unknown text mode {mode!r}")
     return ". ".join(parts)
 

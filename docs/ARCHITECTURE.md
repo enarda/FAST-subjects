@@ -36,7 +36,7 @@ DRUM record or form ──items──> item ──retrieve──> 30 candidates 
 | `engine.py` | The run engine |
 | `cli.py` | The `fastsub` command; all terminal prompting |
 | `web.py` | The page (`fastsub start`): standard-library HTTP server on 127.0.0.1 |
-| `compare_dense.py`, `audit_pool.py` | Read-only studies over existing runs, outside the pipeline. Each answered a question that shaped a decision (DECISIONS.md: dense retrieval, plain-heading lift) |
+| `audit_pool.py` | A read-only study over existing runs, outside the pipeline. It measured the plain-heading lift (DECISIONS.md) and is the instrument for two open items: the base-label weight and the Geographic veto (ROADMAP.md) |
 
 ## Where things live
 
@@ -88,7 +88,9 @@ pip install -e ".[test]"
 python -m pytest
 ```
 
-Tests run without network, GPU or a model: DRUM is mocked, `tests/fake_llama_server.py` stands in for `llama-server`, and meaning search is switched off unless a test turns it on (`tests/conftest.py`). A few tests read files too large or too local to ship (the full FAST MARCXML, a 20-record hand-checked sample, the 99-item pilot harvest). They look in `$FASTSUB_TEST_DATA` (default `tests/data/`) and are skipped when the files are absent.
+Tests run without network, GPU or a model: DRUM is mocked, `tests/fake_llama_server.py` stands in for `llama-server`, and meaning search is switched off unless a test turns it on (`tests/conftest.py`). One test reads files too large to ship: the full FAST MARCXML and a 20-record hand-checked sample of it. It checks the record reader against real data and is worth running when OCLC releases a new FAST file. It looks in `$FASTSUB_TEST_DATA` (default `tests/data/`) and is skipped when the files are absent.
+
+Each test file covers one module or one path: `test_fast_records`, `test_index`, `test_items`, `test_retrieve` (word search, meaning search, fusion, rerank, lift, cap), `test_models`, `test_prune`, `test_runs`, `test_marc`, `test_review_page`, `test_audit_pool`, and end to end, `test_workflow` (the command line) and `test_web` (the page).
 
 The page's JavaScript is checked by driving it in a headless browser; it has no automated test.
 
@@ -107,5 +109,4 @@ Developer entry points:
 | `fastsub normalize SRC [OUT]` | FAST MARCXML to JSONL only |
 | `python -m fastsub.review_page RUN_DIR` | Rebuild `review.html`, printing the full traceback on failure |
 | `python -m fastsub.models serve PROFILE` | Print the `llama-server` command for running a model by hand |
-| `python -m fastsub.compare_dense RUN_DIR ...` | Meaning search against word search on existing runs |
 | `python -m fastsub.audit_pool RUN_DIR ...` | Displaced plain headings and Geographic crowding in the candidate pool |
