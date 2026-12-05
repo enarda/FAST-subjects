@@ -327,6 +327,3 @@ def test_all_sample_records_match_byte_for_byte():
             else:
                 assert expected_value == actual.get(key), f"{fid}.{key}"
 
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))

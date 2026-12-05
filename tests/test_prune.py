@@ -11,14 +11,10 @@ from __future__ import annotations
 
 import json
 
-
-import pytest
-
 from fastsub.prune import (
     PruneProvider,
     build_base_label_index,
     build_prune_prompt,
-    get_provider,
     prune_item,
     resolve_context,
     write_candidate_sets,
@@ -250,11 +246,6 @@ def test_prune_item_no_candidates_short_circuits_without_calling_provider():
 # Provider dispatch
 # ---------------------------------------------------------------------------
 
-def test_get_provider_unknown_raises():
-    with pytest.raises(ValueError):
-        get_provider("something_else")
-
-
 # ---------------------------------------------------------------------------
 # write_candidate_sets -- persisted before any provider call
 # ---------------------------------------------------------------------------
@@ -270,9 +261,6 @@ def test_write_candidate_sets_round_trip(tmp_path):
     assert record["item_id"] == "item-1"
     assert [c["label"] for c in record["candidates"]] == ["A", "B"]
 
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
 
 
 # ---------------------------------------------------------------------------

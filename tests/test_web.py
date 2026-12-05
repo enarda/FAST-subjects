@@ -22,7 +22,7 @@ from urllib.parse import quote, unquote, urlencode
 import pytest
 import requests
 
-from fastsub.items import ENTERED_TEXT, item_from_form
+from fastsub.items import ENTERED_TEXT
 from fastsub.models import ModelPool, find_llama_server
 from fastsub.engine import SearchIndex, order_models
 from fastsub.web import App, item_from_post, make_server, split_keywords
@@ -38,14 +38,6 @@ DRUM_ITEM = "4d3e8c75-3f4f-4857-82a2-4c5474fa88fc"
 # ---------------------------------------------------------------------------
 # pure pieces
 # ---------------------------------------------------------------------------
-
-def test_item_from_form_tiers():
-    assert item_from_form("u", "T", "Some text", [])["query_source"] == ENTERED_TEXT
-    assert item_from_form("u", "T", "  ", ["a"])["query_source"] == "title_subjects"
-    assert item_from_form("u", "T", "x", [], query_source="item_abstract")["query_source"] == "item_abstract"
-    it = item_from_form("u", "  ", "x", [" a ", ""])
-    assert it["title"] is None and it["subjects"] == ["a"]
-
 
 def test_split_keywords():
     assert split_keywords("zooarchaeology; foodways;;\nslavery ") == ["zooarchaeology", "foodways", "slavery"]

@@ -1,8 +1,9 @@
-"""drum.load_item text tiers (v0.5.0: tier 3 is title_subjects)."""
+"""The item and its text tier, from DSpace JSON and from the form
+(DECISIONS.md#item-text-tiers)."""
 
 import json
 
-from fastsub.items import load_item
+from fastsub.items import ENTERED_TEXT, item_from_form, load_item
 
 
 def _item(tmp_path, md):
@@ -25,3 +26,11 @@ def test_no_usable_text_is_title_subjects_with_no_abstract(tmp_path):
     it = _item(tmp_path, {"dc.title": [{"value": "T"}], "dc.subject": [{"value": "k"}],
                           "dc.description": [{"value": "Presented at a venue."}]})
     assert (it["query_source"], it["abstract"], it["subjects"]) == ("title_subjects", None, ["k"])
+
+
+def test_item_from_form_tiers():
+    assert item_from_form("u", "T", "Some text", [])["query_source"] == ENTERED_TEXT
+    assert item_from_form("u", "T", "  ", ["a"])["query_source"] == "title_subjects"
+    assert item_from_form("u", "T", "x", [], query_source="item_abstract")["query_source"] == "item_abstract"
+    it = item_from_form("u", "  ", "x", [" a ", ""])
+    assert it["title"] is None and it["subjects"] == ["a"]
